@@ -65,7 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Block new dependencies with high or critical advisories
-        uses: actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
         with:
           fail-on-severity: high
 
@@ -184,7 +184,7 @@ jobs:
       # a read-only token, so that upload is skipped instead of failing with 403.
       - name: Upload SARIF
         if: always() && steps.sarif.outcome == 'success' && github.actor != 'dependabot[bot]'
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: /tmp/trivy-image.sarif
           category: trivy-image-main
@@ -238,7 +238,7 @@ jobs:
 
       - name: Upload SARIF
         if: always() && steps.sarif.outcome == 'success' && github.actor != 'dependabot[bot]'
-        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        uses: github/codeql-action/upload-sarif@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
         with:
           sarif_file: /tmp/trivy-release.sarif
           category: trivy-release-${{ matrix.tag }}
