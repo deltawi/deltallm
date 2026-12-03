@@ -78,6 +78,12 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Pick the Debian package refresh date
+        if: inputs.publish-release
+        id: apt-refresh
+        # A new value forces the cached apt-get upgrade layer to run again, so a
+        # release picks up Debian security fixes published since the last build.
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - name: Build immutable release artifact without release tags
         if: inputs.publish-release
         id: release-build
@@ -87,7 +93,9 @@ jobs:
           file: ./Dockerfile
           platforms: linux/amd64,linux/arm64
           outputs: type=image,name=deltallm/deltallm,push-by-digest=true,name-canonical=true,push=true
-          build-args: INSTALL_PRESIDIO=${{ matrix.presidio }}
+          build-args: |
+            INSTALL_PRESIDIO=${{ matrix.presidio }}
+            APT_REFRESH=${{ steps.apt-refresh.outputs.date }}
           # Attach an SPDX SBOM and full SLSA provenance to every platform in the index.
           # The release workflow signs the index digest, which covers both.
           sbom: true

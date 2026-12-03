@@ -16,9 +16,14 @@ FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec
 FROM python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS base
 WORKDIR /app
 # `apt-get upgrade` pulls Debian security fixes released after the base image was
-# built. The system setuptools/wheel are removed: the app runs from /opt/venv, and
-# their vendored copies of jaraco.context and wheel carry known CVEs.
-RUN apt-get update \
+# built. A cached layer would keep old packages, so release builds pass the UTC
+# date as APT_REFRESH; a new value forces this step to run again. For a manual
+# rebuild, pass any new value (or use --no-cache). The system setuptools/wheel are
+# removed: the app runs from /opt/venv, and their vendored copies of jaraco.context
+# and wheel carry known CVEs.
+ARG APT_REFRESH=
+RUN echo "apt refresh: ${APT_REFRESH:-unset}" \
+    && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends libpq5 curl libatomic1 libstdc++6 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
