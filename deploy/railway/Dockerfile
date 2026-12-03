@@ -4,7 +4,7 @@
 # Base images are written out in each FROM line (not ARGs) so Dependabot can
 # update the tag and digest together.
 
-FROM --platform=$BUILDPLATFORM node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS frontend
+FROM --platform=$BUILDPLATFORM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend
 WORKDIR /app/ui
 COPY ui/package.json ui/package-lock.json ./
 ENV NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=false
@@ -12,21 +12,24 @@ RUN npm ci --prefer-offline
 COPY ui/ ./
 RUN npm run build
 
-FROM node:22.23.4-bookworm-slim@sha256:5ec23b7c622b00547753bc6ffd78085dd868a68aeb41c8e0a1418f033e13d96d AS node-runtime
-FROM python:3.11.18-slim-bookworm@sha256:a83ba18aef0f865b1a4a611c2cf460fe446f2795673bbb9fe43be570439e3b39 AS base
+FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node-runtime
+FROM python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS base
 WORKDIR /app
+# `apt-get upgrade` pulls Debian security fixes released after the base image was
+# built. The system setuptools/wheel are removed: the app runs from /opt/venv, and
+# their vendored copies of jaraco.context and wheel carry known CVEs.
 RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends libpq5 curl libatomic1 libstdc++6 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
+    && python -m pip uninstall -y setuptools wheel \
     && groupadd --gid 10001 deltallm \
     && useradd --uid 10001 --gid 10001 --create-home deltallm \
     && mkdir -p /app/data \
     && chown 10001:10001 /app/data
+# The runtime needs only the node binary (for the bundled Prisma CLI). npm is
+# copied into the builder stage alone, so its bundled packages are not shipped.
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node
-COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
-    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
-    && node --version && npm --version
 ENV PATH=/opt/venv/bin:$PATH \
     PRISMA_BINARY_CACHE_DIR=/opt/prisma/binaries \
     PRISMA_NODEENV_CACHE_DIR=/opt/prisma/nodeenv \
@@ -38,6 +41,10 @@ ENV PATH=/opt/venv/bin:$PATH \
 
 FROM base AS builder
 ARG INSTALL_PRESIDIO=false
+COPY --from=node-runtime /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && node --version && npm --version
 RUN pip install --no-cache-dir --no-deps uv==0.9.28
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_LINK_MODE=copy
 RUN apt-get update \

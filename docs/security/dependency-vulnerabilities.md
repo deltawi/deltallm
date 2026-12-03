@@ -13,10 +13,18 @@ To report a vulnerability in DeltaLLM's own code, use the
 | --- | --- | --- |
 | Python packages (`pyproject.toml`, `uv.lock`) | Dependabot alerts; `pip-audit` in the **Security scan** workflow | Dependabot security update pull request |
 | Admin UI and root npm packages (`package-lock.json` files) | Dependabot alerts; `npm audit` in the **Security scan** workflow, on `main` and on the UI lock file of the latest release | Dependabot security update pull request |
-| Container base images (Debian packages) | Trivy image scan of the current build and of the published `latest` and `latest-presidio` images | Dependabot docker pull request that moves the pinned base image digest |
+| Container base images (Debian packages) | Trivy image scan of the current build and of the published `latest` and `latest-presidio` images | The image build runs `apt-get upgrade`, so Debian security fixes ship with the next image build; Dependabot docker pull requests move the pinned base image digest |
 | Node.js and CPython runtimes in the image | `scripts/ci/check_image_runtimes.py` compares the image's versions with the Node.js and CPython security release feeds (Trivy does not see these binaries) | Dependabot docker pull request |
 | GitHub Actions | Dependabot alerts | Dependabot pull request that moves the pinned commit SHA |
 | Isolated SDK test pins (`tests/openai_sdk`, `tests/realtime`) | Dependabot alerts; `pip-audit` | Dependabot pull request |
+
+The runtime image ships only what the gateway runs, so scanners have less to flag:
+
+- Node.js is there only for the bundled Prisma CLI that runs migrations. The image copies the
+  `node` binary; `npm` and `npx` stay in the build stage, so npm's own bundled packages are not
+  shipped.
+- The app runs from `/opt/venv`. The base image's system `setuptools` and `wheel` are removed,
+  because their vendored packages carry advisories and nothing uses them at runtime.
 
 The **Security scan** workflow (`.github/workflows/security-scan.yml`) runs:
 
