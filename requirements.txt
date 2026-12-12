@@ -43,7 +43,7 @@ h11==0.16.0
     #   uvicorn
 httpcore==1.0.9
     # via httpx
-httpcore2==2.17.0
+httpcore2==2.16.0
     # via deltallm-core-api
 httptools==0.9.0
     # via uvicorn
@@ -71,7 +71,7 @@ prometheus-client==0.24.1
     # via deltallm-core-api
 pycparser==3.12 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
     # via cffi
-pydantic==2.14.3
+pydantic==2.14.4
     # via
     #   deltallm-core-api
     #   fastapi
@@ -133,7 +133,7 @@ typing-inspection==0.4.5
     #   pydantic-settings
 urllib3==2.8.0
     # via botocore
-uvicorn==0.55.0
+uvicorn==0.54.0
     # via deltallm-core-api
 uvloop==0.23.0 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'
     # via uvicorn
