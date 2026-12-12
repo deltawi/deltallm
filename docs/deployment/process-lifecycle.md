@@ -106,7 +106,7 @@ migration Job. Custom commands, reload and multiple Uvicorn workers are outside
 this contract. Direct `uvicorn src.main:app` remains a development/embedding path;
 it does not receive the managed signal before Uvicorn's connection drain.
 
-The managed entrypoint requires Uvicorn 0.54.0, the version in `uv.lock`. It
+The managed entrypoint requires Uvicorn 0.55.0, the version in `uv.lock`. It
 stops at startup when a different version is installed, because it extends
 Uvicorn's drain and lifespan hooks. When application startup or the socket bind
 fails, the process exits with status 1. Uvicorn selects `httptools` for HTTP/1.1
