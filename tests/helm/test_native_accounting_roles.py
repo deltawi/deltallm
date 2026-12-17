@@ -336,3 +336,18 @@ def test_native_roles_do_not_count_upload_permits():
         "--set",
         "accountingRequest.config.general_settings.gateway_ingress_upload_max_active=8",
     )
+
+
+def test_native_roles_skip_the_http_inbound_check_of_the_api_settings():
+    # The API fits 80 + 16 + 4 + 4 permits. Native roles use fixed limits.
+    documents = _render(
+        *arguments(
+            "--set",
+            "config.general_settings.gateway_ingress_max_active=80",
+            "--set",
+            "accountingRequest.config.general_settings.gateway_ingress_max_active=100",
+            "--set",
+            "dependencyCapacity.extended.fileDescriptors.inboundConnectionsPerProcess=104",
+        )
+    )
+    assert _by_kind_and_name(documents, "ConfigMap", "deltallm-dependency-capacity")

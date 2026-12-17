@@ -64,13 +64,15 @@ FILE_UPLOAD_PATHS = frozenset({"/v1/files"})
 
 
 def ingress_class(path: str, method: str) -> IngressClass:
+    # The router answers /v1/files/ with a redirect before it reads the body,
+    # so only the exact upload path streams. Other forms stay buffered.
+    if method == "POST" and path in FILE_UPLOAD_PATHS:
+        return IngressClass.UPLOAD
     path = path.rstrip("/")
     if method in {"GET", "HEAD"} and path in HEALTH_PATHS:
         return IngressClass.HEALTH
     if method == "POST" and path in INFERENCE_PATHS:
         return IngressClass.INFERENCE
-    if method == "POST" and path in FILE_UPLOAD_PATHS:
-        return IngressClass.UPLOAD
     return IngressClass.CONTROL
 
 

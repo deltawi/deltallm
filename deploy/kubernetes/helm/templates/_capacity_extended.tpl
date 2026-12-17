@@ -28,7 +28,8 @@
 {{- if lt (int $fd.inboundConnectionsPerProcess) (add $httpInbound $sockets) -}}
 {{- fail "Realtime and HTTP admission must fit in the inbound connection allocation" -}}
 {{- end -}}
-{{- else if and $e.enabled $g.gateway_ingress_enabled (lt (int $fd.inboundConnectionsPerProcess) $httpInbound) -}}
+{{- /* Native accounting roles use the fixed limits of their own application. */}}
+{{- else if and $e.enabled $g.gateway_ingress_enabled (not $minimal) (lt (int $fd.inboundConnectionsPerProcess) $httpInbound) -}}
 {{- fail "HTTP admission must fit in the inbound connection allocation" -}}
 {{- end -}}
 {{- $engines := 2 -}}

@@ -466,7 +466,7 @@ async def test_queued_request_rechecks_drain_and_releases_only_its_permit():
     assert rt.requests.active == rt.requests.waiters == 0
 
 
-@pytest.mark.parametrize("path", ["/v1/files", "/v1/files/"])
+@pytest.mark.parametrize("path", ["/v1/files"])
 async def test_file_upload_streams_without_buffering_or_charging_control_budget(path: str) -> None:
     rt = IngressRuntime(
         IngressLimits(

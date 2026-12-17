@@ -156,7 +156,7 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     if validator != "key_service" or key_service is None:
         _require_unexpired_jwt(auth)
         _require_unexpired_principal(auth)
-        await _revalidate_jwt(request, auth, raw_key)
+        await _revalidate_jwt(request, raw_key)
         await _require_active_organization(request, auth)
         return auth
     try:
@@ -174,12 +174,11 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     return fresh
 
 
-async def _revalidate_jwt(request: Request, auth: UserAPIKeyAuth, raw_key: str) -> None:
+async def _revalidate_jwt(request: Request, raw_key: str) -> None:
     # The built-in JWT validator has no side effects, so it runs again. This
     # rejects a token whose signing key the issuer removed during the upload.
-    metadata = auth.metadata if isinstance(auth.metadata, dict) else {}
     jwt_handler = getattr(request.app.state, "jwt_auth_handler", None)
-    if metadata.get("auth_source") != "jwt" or jwt_handler is None:
+    if not getattr(request.state, "auth_jwt_builtin", False) or jwt_handler is None:
         return
     await jwt_handler.validate_token(raw_key)
 
@@ -188,10 +187,19 @@ def _require_unexpired_principal(auth: UserAPIKeyAuth) -> None:
     # A custom hook can return a short-lived principal with an expiry time.
     if not auth.expires:
         return
+    value = auth.expires.strip()
     try:
-        expires = datetime.fromisoformat(auth.expires.replace("Z", "+00:00"))
-    except ValueError:
-        return
+        # ISO 8601 time, or Unix seconds.
+        expires = (
+            datetime.fromtimestamp(float(value), tz=UTC)
+            if value.replace(".", "", 1).isdigit()
+            else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        )
+    except (ValueError, OverflowError, OSError) as exc:
+        # Fail closed: the principal states an expiry that cannot be read.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key expiry"
+        ) from exc
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=UTC)
     if expires <= datetime.now(tz=UTC):
@@ -236,6 +244,9 @@ async def _try_fallback_auth(request: HTTPConnection, raw_token: str) -> UserAPI
     if jwt_handler is not None:
         try:
             claims = await jwt_handler.validate_token(raw_token)
+            # A custom hook can also return auth_source="jwt"; only this
+            # validator's result is validated again after an upload.
+            request.state.auth_jwt_builtin = True
             return annotate_auth_metadata(
                 UserAPIKeyAuth(
                     api_key=f"jwt:{claims.get('user_id') or claims.get('email') or 'unknown'}",

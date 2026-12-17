@@ -162,7 +162,8 @@ async def test_auth_fallback_limits_require_restart(name) -> None:
 
 def test_only_post_v1_files_uses_the_upload_allocation() -> None:
     assert ingress_class("/v1/files", "POST") is IngressClass.UPLOAD
-    assert ingress_class("/v1/files/", "POST") is IngressClass.UPLOAD
+    # The router redirects /v1/files/ before it reads the body.
+    assert ingress_class("/v1/files/", "POST") is IngressClass.CONTROL
     assert ingress_class("/v1/files", "GET") is IngressClass.CONTROL
     assert ingress_class("/v1/files/file-1", "POST") is IngressClass.CONTROL
     assert ingress_class("/v1/batches", "POST") is IngressClass.CONTROL

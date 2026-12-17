@@ -90,6 +90,9 @@ async def test_rotated_master_key_is_rejected() -> None:
         ("2000-01-01T00:00:00Z", False),
         ("2000-01-01T00:00:00", False),
         ("2999-01-01T00:00:00+00:00", True),
+        ("946684800", False),
+        ("32503680000", True),
+        ("next week", False),
         (None, True),
     ],
 )
@@ -117,6 +120,7 @@ async def test_jwt_is_validated_again(valid) -> None:
         metadata={"auth_source": "jwt", "jwt_claims": {"exp": time.time() + 60}},
     )
     request = _request(validator="fallback", auth=auth, token="jwt", jwt_auth_handler=jwt_handler)
+    request.state.auth_jwt_builtin = True
     if valid:
         assert await recheck_request_api_key(request) is auth
     else:
@@ -124,3 +128,16 @@ async def test_jwt_is_validated_again(valid) -> None:
             await recheck_request_api_key(request)
         assert exc.value.status_code == 401
     jwt_handler.validate_token.assert_awaited_once_with("jwt")
+
+
+async def test_jwt_from_a_custom_hook_is_not_sent_to_the_builtin_validator() -> None:
+    jwt_handler = SimpleNamespace(validate_token=AsyncMock(side_effect=AssertionError))
+    auth = UserAPIKeyAuth(
+        api_key="custom",
+        metadata={"auth_source": "jwt", "jwt_claims": {"exp": time.time() + 60}},
+    )
+    request = _request(
+        validator="fallback", auth=auth, token="other-issuer", jwt_auth_handler=jwt_handler
+    )
+    assert await recheck_request_api_key(request) is auth
+    jwt_handler.validate_token.assert_not_awaited()

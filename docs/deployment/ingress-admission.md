@@ -108,16 +108,19 @@ buffer:
   the route checks the key again before it writes the file, so a key that expires
   or is revoked during the upload cannot create a file. A key service key is
   validated again, and a master key is compared with the current master key. The
-  built-in JWT validator checks a JWT again, including its `exp` claim and its
-  signing key. A custom authentication hook runs only once, because a hook can
+  built-in JWT validator checks a JWT that it accepted again, including its
+  `exp` claim and its signing key. It uses its cached signing keys, as for other
+  requests. A custom authentication hook runs only once, because a hook can
   consume a one-use credential. The route compares the `expires` value that the
-  hook returned with the current time. An `expires` value without a time zone is
-  read as UTC. A custom hook cannot revoke its credential during an upload,
+  hook returned with the current time. Return `expires` as an ISO 8601 time or
+  as Unix seconds. An ISO 8601 time without a time zone is read as UTC. An
+  `expires` value that the route cannot read gets 401. A custom hook cannot revoke its credential during an upload,
   which can take up to `upload_timeout_seconds`. Make the hook return `expires`
   to limit how long its credential stays valid. A custom hook must not read the
   request body on this route. Body parse errors are not audited, as before.
 - The multipart parser spools large files to local disk. The request can have one
-  file and at most 16 form fields. Text fields stay in memory, so each text field
+  file and at most 16 form fields. Only `POST /v1/files` streams. A request to
+  `/v1/files/` gets a redirect and uses the buffered control path, as before. Text fields stay in memory, so each text field
   can have at most 64 KiB. A larger field gets 400.
 - The gateway enforces `embeddings_batch_max_file_bytes` plus 64 KiB of multipart
   overhead while it streams. `embeddings_batch_max_file_bytes` must not exceed
@@ -174,7 +177,8 @@ other files. This keeps
 For other deployments, keep two times the upload budget of all processes that
 share a scratch volume below the volume size. Batch creation with the S3 backend
 also spools the input file to `/tmp`. The 64 MiB reserve does not cover large
-input files, so lower the upload budget when files are large. The chart does not
+input files or audio request spools, so lower the upload budget when files are
+large or when you raise the inference body budget. The chart does not
 bound concurrent batch creation spools.
 
 When `dependencyCapacity.extended.enabled` is true, the chart also checks that the
