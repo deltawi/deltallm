@@ -111,6 +111,7 @@ config:
     gateway_ingress_health_max_active: 4
     gateway_ingress_control_max_active: 16
     gateway_ingress_control_max_buffered_bytes: 67108864
+    gateway_ingress_upload_max_bytes: 268435456
     gateway_preflight_capacity_enabled: true
     gateway_preflight_global_max_parallel: 300
     gateway_preflight_org_max_parallel: 100

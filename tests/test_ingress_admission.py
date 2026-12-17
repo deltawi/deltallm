@@ -9,7 +9,14 @@ from unittest.mock import AsyncMock
 import pytest
 from starlette.types import Message, Scope
 
-from src.ingress import IngressClass, IngressLimits, IngressRuntime, ingress_class
+from src.ingress import (
+    IngressClass,
+    IngressLimits,
+    IngressRuntime,
+    UPLOAD_ALLOCATION,
+    ingress_class,
+)
+from src.metrics.admission import ingress_bytes
 from src.middleware.ingress import IngressMiddleware
 from src.middleware.request_timing import RequestTimingMiddleware
 from src.metrics.request_phases import request_in_flight, request_route
@@ -457,3 +464,305 @@ async def test_queued_request_rechecks_drain_and_releases_only_its_permit():
     receive.assert_not_called()
     assert send.await_args_list[0].args[0]["status"] == 503
     assert rt.requests.active == rt.requests.waiters == 0
+
+
+@pytest.mark.parametrize("path", ["/v1/files", "/v1/files/"])
+async def test_file_upload_streams_without_buffering_or_charging_control_budget(path: str) -> None:
+    rt = IngressRuntime(
+        IngressLimits(
+            enabled=True,
+            max_body_bytes=4,
+            control_max_buffered_bytes=4,
+            upload_max_bytes=16,
+        ),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    # Fill the control buffer completely; file uploads must use their own budget.
+    rt.reserve_bytes(4, IngressClass.CONTROL)
+    chunks = [b"1234", b"5678", b"90"]
+    receive_calls = 0
+    seen_chunks: list[bytes] = []
+    peak_upload_bytes = 0
+
+    async def receive() -> Message:
+        nonlocal receive_calls
+        chunk = chunks[receive_calls]
+        receive_calls += 1
+        return {"type": "http.request", "body": chunk, "more_body": receive_calls < len(chunks)}
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        nonlocal peak_upload_bytes
+        # Ingress must not read or buffer the body before calling the app.
+        assert receive_calls == 0
+        assert rt.upload_bytes == 0
+        while True:
+            message = await wrapped_receive()
+            seen_chunks.append(message["body"])
+            peak_upload_bytes = max(peak_upload_bytes, rt.upload_bytes)
+            assert rt._buffered_bytes[IngressClass.CONTROL] == 4
+            if not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    send = AsyncMock()
+    try:
+        await IngressMiddleware(app)(
+            scope(rt, path, headers=[(b"content-length", b"10")]), receive, send
+        )
+        assert send.await_args_list[0].args[0]["status"] == 200
+        assert seen_chunks == chunks
+        assert peak_upload_bytes == 10
+        assert rt.upload_bytes == 0
+        assert rt.control.active == 0
+    finally:
+        rt.release_bytes(4, IngressClass.CONTROL)
+
+
+async def test_active_file_upload_cannot_starve_control_requests() -> None:
+    rt = IngressRuntime(
+        IngressLimits(
+            enabled=True,
+            max_body_bytes=4,
+            control_max_active=2,
+            control_max_buffered_bytes=4,
+            upload_max_bytes=16,
+        ),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    upload_started, finish_upload = asyncio.Event(), asyncio.Event()
+
+    async def upload_app(_scope, wrapped_receive, send) -> None:
+        first = await wrapped_receive()
+        assert first["body"] == b"12345678"
+        upload_started.set()
+        await finish_upload.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = IngressMiddleware(upload_app)
+    upload_task = asyncio.create_task(
+        middleware(
+            scope(rt, "/v1/files"),
+            AsyncMock(
+                return_value={"type": "http.request", "body": b"12345678", "more_body": False}
+            ),
+            AsyncMock(),
+        )
+    )
+    try:
+        await asyncio.wait_for(upload_started.wait(), 1)
+        assert rt.upload_bytes == 8
+        assert rt._buffered_bytes[IngressClass.CONTROL] == 0
+        control_app = AsyncMock()
+        await IngressMiddleware(control_app)(
+            scope(rt, "/v1/batches"),
+            AsyncMock(return_value={"type": "http.request", "body": b"1234"}),
+            AsyncMock(),
+        )
+        control_app.assert_awaited_once()
+        finish_upload.set()
+        await upload_task
+        assert rt.upload_bytes == 0
+        assert rt._buffered_bytes[IngressClass.CONTROL] == 0
+        assert rt.control.active == 0
+    finally:
+        finish_upload.set()
+        upload_task.cancel()
+        await asyncio.gather(upload_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    ("headers", "status", "code"),
+    [
+        ([(b"content-length", b"13")], 413, "gateway_request_body_too_large"),
+        ([(b"content-length", b"11")], 503, "gateway_ingress_buffer_full"),
+        ([(b"content-length", b"-1")], 400, "invalid_content_length"),
+        ([(b"content-length", b"1"), (b"content-length", b"1")], 400, "invalid_content_length"),
+    ],
+)
+async def test_file_upload_declared_limits_reject_before_app(headers, status, code) -> None:
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, upload_max_bytes=10),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    app, receive, send = AsyncMock(), AsyncMock(), AsyncMock()
+    await IngressMiddleware(app)(scope(rt, "/v1/files", headers=headers), receive, send)
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == status
+    assert json.loads(body["body"])["error"]["code"] == code
+    app.assert_not_called()
+    receive.assert_not_called()
+    assert rt.upload_bytes == 0
+    assert rt.control.active == 0
+
+
+@pytest.mark.parametrize(
+    ("chunks", "headers", "status", "code"),
+    [
+        ([b"123456", b"7890123"], [], 413, "gateway_request_body_too_large"),
+        ([b"123456", b"78901"], [], 503, "gateway_ingress_buffer_full"),
+        ([b"1234"], [(b"content-length", b"3")], 400, "invalid_content_length"),
+        ([b"12"], [(b"content-length", b"3")], 400, "invalid_content_length"),
+    ],
+)
+async def test_file_upload_enforces_streaming_size_budget_and_length(
+    chunks, headers, status, code
+) -> None:
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, upload_max_bytes=10),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    gauge = ingress_bytes.labels(UPLOAD_ALLOCATION)
+    before = gauge._value.get()
+    receive = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": chunk, "more_body": i < len(chunks) - 1}
+            for i, chunk in enumerate(chunks)
+        ]
+    )
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        while True:
+            message = await wrapped_receive()
+            if not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    send = AsyncMock()
+    await IngressMiddleware(app)(scope(rt, "/v1/files", headers=headers), receive, send)
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == status
+    assert json.loads(body["body"])["error"]["code"] == code
+    assert rt.upload_bytes == 0
+    assert rt.control.active == 0
+    assert gauge._value.get() == before
+
+
+async def test_concurrent_file_uploads_bound_upload_bytes_without_leaking() -> None:
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, control_max_active=2, upload_max_bytes=10),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    first_chunk_read, release_first = asyncio.Event(), asyncio.Event()
+
+    async def first_app(_scope, wrapped_receive, send) -> None:
+        msg = await wrapped_receive()
+        assert msg["body"] == b"123456"
+        first_chunk_read.set()
+        await release_first.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def second_app(_scope, wrapped_receive, send) -> None:
+        while True:
+            msg = await wrapped_receive()
+            if not msg.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    first_task = asyncio.create_task(
+        IngressMiddleware(first_app)(
+            scope(rt, "/v1/files"),
+            AsyncMock(return_value={"type": "http.request", "body": b"123456", "more_body": False}),
+            AsyncMock(),
+        )
+    )
+    try:
+        await asyncio.wait_for(first_chunk_read.wait(), 1)
+        assert rt.upload_bytes == 6
+        second_send = AsyncMock()
+        second_receive = AsyncMock(
+            side_effect=[
+                {"type": "http.request", "body": b"abcd", "more_body": True},
+                {"type": "http.request", "body": b"e", "more_body": False},
+            ]
+        )
+        await IngressMiddleware(second_app)(scope(rt, "/v1/files"), second_receive, second_send)
+        start, body = [call.args[0] for call in second_send.await_args_list]
+        assert start["status"] == 503
+        assert json.loads(body["body"])["error"]["code"] == "gateway_ingress_buffer_full"
+        # The rejected second upload releases its 4 bytes; the first keeps its 6 bytes.
+        assert rt.upload_bytes == 6
+        assert rt.control.active == 1
+        release_first.set()
+        await first_task
+        assert rt.upload_bytes == 0
+        assert rt.control.active == 0
+    finally:
+        release_first.set()
+        first_task.cancel()
+        await asyncio.gather(first_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "termination", ["disconnect", "cancel", "timeout", "send_failure", "app_failure"]
+)
+async def test_file_upload_termination_releases_every_owned_resource(termination: str) -> None:
+    from starlette.requests import ClientDisconnect
+
+    rt = IngressRuntime(
+        IngressLimits(
+            enabled=True, max_body_bytes=4, upload_max_bytes=16, body_timeout_seconds=0.02
+        ),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    gauge = ingress_bytes.labels(UPLOAD_ALLOCATION)
+    before = gauge._value.get()
+    blocked = asyncio.Event()
+    calls = 0
+
+    async def receive() -> Message:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {"type": "http.request", "body": b"123", "more_body": True}
+        if termination == "disconnect":
+            return {"type": "http.disconnect"}
+        if termination in {"cancel", "timeout"}:
+            blocked.set()
+            await asyncio.Event().wait()
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        while True:
+            msg = await wrapped_receive()
+            if msg["type"] == "http.disconnect":
+                raise ClientDisconnect()
+            if not msg.get("more_body", False):
+                break
+        if termination == "app_failure":
+            raise RuntimeError("upload handler failed")
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    send = AsyncMock(side_effect=OSError("closed") if termination == "send_failure" else None)
+    task = asyncio.create_task(IngressMiddleware(app)(scope(rt, "/v1/files"), receive, send))
+    try:
+        if termination == "cancel":
+            await asyncio.wait_for(blocked.wait(), 1)
+            task.cancel()
+        results = await asyncio.gather(task, return_exceptions=True)
+        if termination == "timeout":
+            assert send.await_args_list[0].args[0]["status"] == 408
+        elif termination == "disconnect":
+            send.assert_not_called()
+            assert results[0] is None
+        else:
+            expected = {
+                "cancel": asyncio.CancelledError,
+                "send_failure": OSError,
+                "app_failure": RuntimeError,
+            }[termination]
+            assert isinstance(results[0], expected)
+        assert rt.upload_bytes == 0
+        assert rt.control.active == 0
+        assert gauge._value.get() == before
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

@@ -30,6 +30,7 @@ general_settings:
   gateway_ingress_health_max_active: 4
   gateway_ingress_control_max_active: 16
   gateway_ingress_control_max_buffered_bytes: 67108864
+  gateway_ingress_upload_max_bytes: 268435456
 ```
 
 Restart API processes after changing these fields. The dynamic configuration API
@@ -83,9 +84,18 @@ or cancellation.
 The byte budget is not a process RSS limit. Buffer conversion temporarily copies
 one body; Python allocation overhead, parsed objects, provider responses, and
 HTTP-server buffers also need memory. Set the pod memory budget with that headroom
-and measure it. This ingress limit also applies to file and audio uploads; choose
-an appropriate maximum for the upload APIs you expose. Configure connection,
-header, and transport limits at the HTTP server and edge as well.
+and measure it. `POST /v1/files` uses a streaming upload path instead of the
+in-memory ingress buffer. The gateway lets the multipart parser spool large files
+to disk, enforces `embeddings_batch_max_file_bytes` plus 64 KiB of multipart
+overhead while streaming, and charges uploaded bytes against the separate
+`gateway_ingress_upload_max_bytes` budget. This keeps large file uploads from
+exhausting `control_max_buffered_bytes`. If ingress is enabled and
+`embeddings_batch_max_file_bytes` plus multipart overhead is larger than
+`gateway_ingress_upload_max_bytes`, startup logs a warning because uploads at the
+file limit fail with 503. Audio uploads on inference routes still use
+`max_body_bytes`; choose an appropriate maximum for the upload APIs you expose.
+Configure connection, header, and transport limits at the HTTP server and edge as
+well.
 
 ## Handle local rejection
 
@@ -197,9 +207,10 @@ The [reproduction guide](../project/issue-320-rps-reproduction.md#restore-histor
 explains how to restore earlier overload comparisons without treating them as
 production qualification.
 
-Use `deltallm_ingress_active`, `deltallm_ingress_waiters`, and
-`deltallm_ingress_buffered_bytes` by the fixed `allocation` label (`inference`,
-`control`, `health`). `deltallm_ingress_queue_seconds` and
+Use `deltallm_ingress_active` and `deltallm_ingress_waiters` by the fixed
+`allocation` label (`inference`, `control`, `health`), and
+`deltallm_ingress_buffered_bytes` by `allocation` (`inference`, `control`,
+`health`, `upload`). `deltallm_ingress_queue_seconds` and
 `deltallm_ingress_rejections_total` expose waiting and rejection outcomes.
 `deltallm_auth_fallback_tasks` includes overdue owned work;
 `deltallm_auth_fallback_callers` counts live callers. The `events_total` and
@@ -208,7 +219,8 @@ caller/execution duration without credential, tenant, or exception-text labels.
 
 For each API process, the example permits at most 100 inference lifetimes, 16
 control lifetimes, and 4 health lifetimes, with up to 128 MiB of charged raw bodies
-across the inference and control allocations. Auth fallback can run at most 8
+across the inference and control allocations and up to 256 MiB of streamed file
+uploads across `/v1/files`. Auth fallback can run at most 8
 owned lookups and retain at most 40 tasks/callers. Multiply by processes per pod
 and peak pods, including rolling-update surge, when checking shared dependencies.
 These are configured ceilings; they are not throughput promises. Measure warm and

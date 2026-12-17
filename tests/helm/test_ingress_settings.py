@@ -48,6 +48,7 @@ def render(*args: str) -> subprocess.CompletedProcess[str]:
         ("health_max_active", "0"),
         ("control_max_active", "0"),
         ("control_max_buffered_bytes", "0"),
+        ("upload_max_bytes", "0"),
     ],
 )
 def test_chart_rejects_invalid_ingress_budget(name: str, invalid: str) -> None:
@@ -77,6 +78,7 @@ def test_rendered_config_has_explicit_ingress_budgets(overlay: str | None) -> No
     assert general["gateway_ingress_max_waiters"] == 0
     assert general["gateway_ingress_max_buffered_bytes"] == 67108864
     assert general["gateway_ingress_control_max_active"] == 16
+    assert general["gateway_ingress_upload_max_bytes"] == 268435456
     assert general["auth_fallback_max_active"] == 8
 
 

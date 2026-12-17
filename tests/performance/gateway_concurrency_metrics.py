@@ -247,6 +247,7 @@ LABEL_VALUES = {
         "inference",
         "control",
         "health",
+        "upload",
         "foreground",
         "telemetry",
         "telemetry_settlement",

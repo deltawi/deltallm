@@ -6,6 +6,7 @@ import asyncio
 from time import perf_counter
 
 from starlette._utils import get_route_path
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -13,10 +14,13 @@ from src.concurrency import CapacityGateFull, CapacityGateTimedOut
 from src.ingress import (
     DRAINING_CODE,
     IngressBodyLimit,
+    IngressBodyTimeout,
     IngressBufferFull,
     IngressClass,
+    IngressInvalidContentLength,
     IngressRuntime,
     ingress_class,
+    is_file_upload_request,
 )
 from src.metrics.admission import (
     ingress_active,
@@ -93,6 +97,69 @@ class _BufferedBody:
         self.size = 0
 
 
+class _StreamingUploadBody:
+    """Stream file upload chunks without buffering the whole body in memory."""
+
+    def __init__(self, runtime: IngressRuntime) -> None:
+        self.runtime = runtime
+        self.expected_length: int | None = None
+        self.size = 0
+        self.rejection: tuple[int, str] | None = None
+        self.disconnected = False
+        self._body_complete = False
+        self._deadline: float | None = None
+
+    def wrap(self, receive: Receive) -> Receive:
+        async def wrapped() -> Message:
+            if self._body_complete:
+                return await receive()
+            if self._deadline is None:
+                self._deadline = (
+                    asyncio.get_running_loop().time() + self.runtime.limits.body_timeout_seconds
+                )
+            try:
+                async with asyncio.timeout_at(self._deadline):
+                    message = await receive()
+            except TimeoutError as exc:
+                self.rejection = (408, "gateway_request_body_timeout")
+                raise IngressBodyTimeout from exc
+            if message["type"] == "http.disconnect":
+                self._body_complete = True
+                self.disconnected = True
+                return message
+            if message["type"] != "http.request":
+                return message
+            chunk = message.get("body", b"")
+            chunk_len = len(chunk)
+            if self.size + chunk_len > self.runtime.file_upload_max_body_bytes:
+                self.rejection = (413, "gateway_request_body_too_large")
+                raise IngressBodyLimit
+            if chunk_len:
+                try:
+                    self.runtime.reserve_upload_bytes(chunk_len)
+                except IngressBufferFull:
+                    self.rejection = (503, "gateway_ingress_buffer_full")
+                    raise
+                self.size += chunk_len
+            more_body = bool(message.get("more_body", False))
+            if self.expected_length is not None and (
+                self.size > self.expected_length
+                or (not more_body and self.size != self.expected_length)
+            ):
+                self.rejection = (400, "invalid_content_length")
+                raise IngressInvalidContentLength
+            if not more_body:
+                self._body_complete = True
+            return message
+
+        return wrapped
+
+    def close(self) -> None:
+        if self.size:
+            self.runtime.release_upload_bytes(self.size)
+            self.size = 0
+
+
 class IngressMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -106,7 +173,9 @@ class IngressMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        allocation = ingress_class(get_route_path(scope), scope.get("method", ""))
+        route_path = get_route_path(scope)
+        method = scope.get("method", "")
+        allocation = ingress_class(route_path, method)
         lifecycle: ProcessLifecycle | None = getattr(
             getattr(application, "state", None), "process_lifecycle", None
         )
@@ -134,7 +203,10 @@ class IngressMiddleware:
         if outcome == "rejected":
             await _reject(scope, receive, send, 503, "gateway_ingress_full")
             return
-        body = _BufferedBody(runtime, allocation)
+        file_upload = is_file_upload_request(route_path, method)
+        body: _BufferedBody | _StreamingUploadBody = (
+            _StreamingUploadBody(runtime) if file_upload else _BufferedBody(runtime, allocation)
+        )
         ingress_active.labels(allocation.value).inc()
         try:
             # A request queued before the signal has not yet been admitted.
@@ -143,15 +215,73 @@ class IngressMiddleware:
                     scope, receive, send, 503, DRAINING_CODE, discard=self.draining_discard
                 )
                 return
-            await self._admitted(
-                scope, receive, send, runtime, body, health=allocation == IngressClass.HEALTH
-            )
+            if isinstance(body, _StreamingUploadBody):
+                await self._admitted_upload(scope, receive, send, runtime, body)
+            else:
+                await self._admitted(
+                    scope, receive, send, runtime, body, health=allocation == IngressClass.HEALTH
+                )
         finally:
             body.close()
             # BoundedCapacityGate never suspends while holding its condition
             # lock. This release cannot strand an untracked shield task.
             await gate.release()
             ingress_active.labels(allocation.value).dec()
+
+    async def _admitted_upload(
+        self,
+        scope: Scope,
+        receive: Receive,
+        send: Send,
+        runtime: IngressRuntime,
+        body: _StreamingUploadBody,
+    ) -> None:
+        try:
+            length = _content_length(scope)
+        except ValueError:
+            await _reject(scope, receive, send, 400, "invalid_content_length")
+            return
+        if length is not None:
+            if length > runtime.file_upload_max_body_bytes:
+                await _reject(scope, receive, send, 413, "gateway_request_body_too_large")
+                return
+            if (
+                not _has_transfer_encoding(scope)
+                and runtime.upload_bytes + length > runtime.limits.upload_max_bytes
+            ):
+                await _reject(scope, receive, send, 503, "gateway_ingress_buffer_full")
+                return
+        body.expected_length = length
+        response_started = False
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if not response_started and (body.rejection is not None or body.disconnected):
+                # Discard downstream fallback error responses (such as FastAPI's
+                # generic 400 body-parse error) so ingress emits its rejection once.
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            # Stream chunks directly to the multipart parser so large uploads
+            # spool to disk instead of sitting whole in process memory.
+            await self.app(scope, body.wrap(receive), tracked_send)
+        except (
+            IngressBodyLimit,
+            IngressBufferFull,
+            IngressBodyTimeout,
+            IngressInvalidContentLength,
+            ClientDisconnect,
+        ):
+            if response_started:
+                raise
+        if body.rejection is not None:
+            if response_started:
+                raise RuntimeError("upload rejection occurred after response started")
+            status_code, code = body.rejection
+            await _reject(scope, receive, send, status_code, code)
 
     async def _admitted(
         self,
@@ -206,10 +336,14 @@ def _content_length(scope: Scope) -> int | None:
     return int(values[0])
 
 
+def _has_transfer_encoding(scope: Scope) -> bool:
+    return any(key.lower() == b"transfer-encoding" for key, _ in scope.get("headers", ()))
+
+
 def _small_declared_body(scope: Scope) -> bool:
     # A parser can keep Content-Length beside Transfer-Encoding and use chunked
     # framing; only a body framed by Content-Length alone has a known size.
-    if any(key.lower() == b"transfer-encoding" for key, _ in scope.get("headers", ())):
+    if _has_transfer_encoding(scope):
         return False
     try:
         length = _content_length(scope)

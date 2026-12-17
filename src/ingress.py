@@ -4,14 +4,22 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+import logging
 from typing import Any
 
 from src.concurrency import BoundedCapacityGate
 from src.config_startup import startup_field_values
 from src.metrics.admission import ingress_active, ingress_bytes
 
+logger = logging.getLogger(__name__)
+
 # Ingress admission refused the request before any handler ran it.
 DRAINING_CODE = "gateway_draining"
+
+# Multipart boundaries, part headers, and form fields around an uploaded file.
+FILE_UPLOAD_MULTIPART_OVERHEAD_BYTES = 64 * 1024
+DEFAULT_FILE_UPLOAD_MAX_BYTES = 52_428_800
+UPLOAD_ALLOCATION = "upload"
 
 
 class IngressClass(StrEnum):
@@ -47,6 +55,7 @@ HEALTH_PATHS = frozenset(
         "/internal/accounting/v1/health",
     }
 )
+FILE_UPLOAD_PATHS = frozenset({"/v1/files"})
 
 
 def ingress_class(path: str, method: str) -> IngressClass:
@@ -56,6 +65,10 @@ def ingress_class(path: str, method: str) -> IngressClass:
     if method == "POST" and path in INFERENCE_PATHS:
         return IngressClass.INFERENCE
     return IngressClass.CONTROL
+
+
+def is_file_upload_request(path: str, method: str) -> bool:
+    return method == "POST" and path.rstrip("/") in FILE_UPLOAD_PATHS
 
 
 @dataclass(frozen=True)
@@ -70,6 +83,7 @@ class IngressLimits:
     health_max_active: int = 4
     control_max_active: int = 16
     control_max_buffered_bytes: int = 64 * 1024 * 1024
+    upload_max_bytes: int = 256 * 1024 * 1024
 
     @classmethod
     def from_settings(cls, general: Any, environment: Any) -> IngressLimits:
@@ -84,9 +98,26 @@ class IngressBufferFull(RuntimeError):
     pass
 
 
+class IngressBodyTimeout(RuntimeError):
+    pass
+
+
+class IngressInvalidContentLength(RuntimeError):
+    pass
+
+
 class IngressRuntime:
-    def __init__(self, limits: IngressLimits) -> None:
+    def __init__(
+        self,
+        limits: IngressLimits,
+        *,
+        file_upload_max_bytes: int = DEFAULT_FILE_UPLOAD_MAX_BYTES,
+        file_upload_overhead_bytes: int = FILE_UPLOAD_MULTIPART_OVERHEAD_BYTES,
+    ) -> None:
         self.limits = limits
+        self.file_upload_max_bytes = file_upload_max_bytes
+        self.file_upload_overhead_bytes = file_upload_overhead_bytes
+        self.file_upload_max_body_bytes = file_upload_max_bytes + file_upload_overhead_bytes
         # A ready idle pod must expose zero to the HPA. Merely constructing the
         # labelled child preserves any existing lifetimes in an embedded runtime.
         for allocation in IngressClass:
@@ -97,10 +128,15 @@ class IngressRuntime:
         self.health = BoundedCapacityGate(concurrency=limits.health_max_active, max_waiters=0)
         self.control = BoundedCapacityGate(concurrency=limits.control_max_active, max_waiters=0)
         self._buffered_bytes = {allocation: 0 for allocation in IngressClass}
+        self._upload_bytes = 0
 
     @property
     def buffered_bytes(self) -> int:
         return self._buffered_bytes[IngressClass.INFERENCE]
+
+    @property
+    def upload_bytes(self) -> int:
+        return self._upload_bytes
 
     def gate(self, allocation: IngressClass) -> BoundedCapacityGate:
         return {
@@ -126,6 +162,32 @@ class IngressRuntime:
         self._buffered_bytes[allocation] -= size
         ingress_bytes.labels(allocation.value).dec(size)
 
+    def reserve_upload_bytes(self, size: int) -> None:
+        if self._upload_bytes + size > self.limits.upload_max_bytes:
+            raise IngressBufferFull
+        self._upload_bytes += size
+        ingress_bytes.labels(UPLOAD_ALLOCATION).inc(size)
+
+    def release_upload_bytes(self, size: int) -> None:
+        if not size:
+            return
+        self._upload_bytes -= size
+        ingress_bytes.labels(UPLOAD_ALLOCATION).dec(size)
+
 
 def initialize_ingress(app: Any, general: Any, environment: Any) -> None:
-    app.state.ingress_runtime = IngressRuntime(IngressLimits.from_settings(general, environment))
+    limits = IngressLimits.from_settings(general, environment)
+    max_file_bytes = int(
+        getattr(general, "embeddings_batch_max_file_bytes", DEFAULT_FILE_UPLOAD_MAX_BYTES)
+    )
+    runtime = IngressRuntime(limits, file_upload_max_bytes=max_file_bytes)
+    if limits.enabled and limits.upload_max_bytes < runtime.file_upload_max_body_bytes:
+        logger.warning(
+            "Batch file upload limit exceeds ingress upload budget: "
+            "embeddings_batch_max_file_bytes (%d) plus multipart overhead (%d) "
+            "is larger than gateway_ingress_upload_max_bytes (%d)",
+            max_file_bytes,
+            runtime.file_upload_overhead_bytes,
+            limits.upload_max_bytes,
+        )
+    app.state.ingress_runtime = runtime
