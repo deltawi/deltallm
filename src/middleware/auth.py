@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -153,6 +154,7 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     key_service: KeyService | None = getattr(request.app.state, "key_service", None)
     if validator != "key_service" or key_service is None:
         _require_unexpired_jwt(auth)
+        _require_unexpired_principal(auth)
         await _require_active_organization(request, auth)
         return auth
     try:
@@ -168,6 +170,20 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     _attach_request_auth_context(request, fresh)
     request.state.auth_validator = "key_service"
     return fresh
+
+
+def _require_unexpired_principal(auth: UserAPIKeyAuth) -> None:
+    # A custom hook can return a short-lived principal with an expiry time.
+    if not auth.expires:
+        return
+    try:
+        expires = datetime.fromisoformat(auth.expires.replace("Z", "+00:00"))
+    except ValueError:
+        return
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(tz=UTC):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key expired")
 
 
 def _require_unexpired_jwt(auth: UserAPIKeyAuth) -> None:

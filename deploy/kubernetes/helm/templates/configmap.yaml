@@ -175,12 +175,17 @@ general_settings:
 {{- end -}}
 {{- /* POST /v1/files keeps a multipart spool and a storage spool of each upload in the
 pod's 512 MiB /tmp emptyDir. For each role that serves the API, keep 2 x the upload
-budget per process below 448 MiB, which leaves 64 MiB for other temporary files. */ -}}
+budget per process below 448 MiB, which leaves 64 MiB for other temporary files.
+Native accounting roles (local_journal) run a separate application without
+/v1/files, so the check skips them. */ -}}
 {{- $uploadRoles := list (list "api" $apiGeneral (default 1 .Values.dependencyCapacity.apiProcessesPerPod)) -}}
 {{- range $role := list (list "batchWorker" "deltallm.batchWorkerConfigYaml" "batchWorkerProcessesPerPod") (list "accountingWorker" "deltallm.accountingWorkerConfigYaml" "accountingWorkerProcessesPerPod") (list "accountingRequest" "deltallm.accountingRequestConfigYaml" "accountingRequestProcessesPerPod") -}}
 {{- if (get $.Values (index $role 0)).enabled -}}
 {{- $roleGeneral := default (dict) (get (include (index $role 1) $ | fromYaml) "general_settings") -}}
+{{- $nativeAccounting := and (ne (index $role 0) "batchWorker") (eq (toString (get $roleGeneral "accounting_execution_mode")) "local_journal") -}}
+{{- if not $nativeAccounting -}}
 {{- $uploadRoles = append $uploadRoles (list (index $role 0) $roleGeneral (default 1 (get $.Values.dependencyCapacity (index $role 2)))) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- range $uploadRole := $uploadRoles -}}

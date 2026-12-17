@@ -108,7 +108,9 @@ buffer:
   the route checks the key again before it writes the file, so a key that expires
   or is revoked during the upload cannot create a file. A key service key is
   validated again, a master key is compared with the current master key, and a
-  JWT `exp` claim is compared with the current time. JWT and custom
+  JWT `exp` claim and the `expires` value that a custom hook returns are
+  compared with the current time. A custom hook expiry without a time zone is
+  read as UTC. JWT and custom
   authentication hooks run only once, because a hook can consume a one-use
   credential. A custom hook must not read the request body on this route. Body
   parse errors are not audited, as before.
@@ -116,11 +118,16 @@ buffer:
   file and at most 16 form fields.
 - The gateway enforces `embeddings_batch_max_file_bytes` plus 64 KiB of multipart
   overhead while it streams. `embeddings_batch_max_file_bytes` must not exceed
-  2147483647, because the file size column is a 32-bit integer. It is a
+  2147483647, because the file size column is a 32-bit integer. The Helm
+  schema checks this bound for an integer value. The application checks a
+  string value, such as `os.environ/...` or `52_428_800`, at startup. It is a
   startup-only setting: restart API processes after you change it.
 - Upload bytes use the separate `upload_max_bytes` budget, not
   `control_max_buffered_bytes`. The gateway charges a declared `Content-Length`
-  before it reads the body. A chunked body is charged as the bytes arrive. The
+  when the route first reads the body, before body bytes arrive. Authentication
+  runs before this read, so a slow authentication check does not hold upload
+  bytes. A declared size larger than `upload_max_bytes` gets 503 before the
+  route runs. A chunked body is charged as the bytes arrive. The
   charge stays until the request ends, because the spooled copies stay on disk
   until then. If the budget is full, the request gets 503.
 - `body_timeout_seconds` is an idle deadline for each body read on this path. A
@@ -152,7 +159,8 @@ copy of the file in `/tmp`. The Helm chart mounts a 512 MiB `/tmp` volume on API
 and batch worker pods. For each of these roles where batch and ingress are
 enabled, the chart fails if `2 x processes per pod x upload_max_bytes` is more
 than 448 MiB. The chart checks the API, batch worker, accounting worker, and
-accounting request roles. It cannot check settings that the database changes at
+accounting request roles. It does not check accounting roles in `local_journal`
+mode, because they run a separate application without `/v1/files`. It cannot check settings that the database changes at
 startup, and it does not read pod `ephemeral-storage` limits. If you set a pod
 `ephemeral-storage` limit, make it larger than the `/tmp` use above plus logs and
 other files. This keeps
@@ -166,7 +174,9 @@ bound concurrent batch creation spools.
 When `dependencyCapacity.extended.enabled` is true, the chart also checks that the
 ingress permits, including `upload_max_active`, fit in
 `inboundConnectionsPerProcess`, and it adds two file descriptors for each upload
-permit to the Python file descriptor budget.
+permit to the Python file descriptor budget. At startup, the gateway does the
+same inbound connection check with the effective settings, including settings
+that the database changes. Startup fails if the permits do not fit.
 
 ## Handle local rejection
 
@@ -181,14 +191,15 @@ permit to the Python file descriptor budget.
 The table lists OpenAI-style error codes. `/messages`, `/v1/messages`, and
 `/v1/messages/count_tokens` use the canonical Anthropic error envelope and
 status-based error type (for example, `overloaded_error` for 503). Capacity errors include `Retry-After: 1`.
-For a valid retryable HTTP/1.1 request, the server parser discards the remaining
-upload without application body reads or a new task. The existing server idle
+For a valid retryable HTTP/1.1 request on a buffered route, the server parser
+discards the remaining upload without application body reads or a new task. The existing server idle
 deadline closes an unfinished upload. An immediate close could erase the error
 response when more upload bytes arrive, as described in
 [HTTP/1.1 teardown](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6).
 Both supported server parsers keep the request boundary; upload bytes cannot
 become a second request. Invalid-body errors and HTTP/1.0 responses still close
-the connection. A `gateway_draining` rejection also closes the connection. Before
+the connection. `POST /v1/files` closes the connection for each rejection before
+the full body arrives; see [Stream batch file uploads](#stream-batch-file-uploads). A `gateway_draining` rejection also closes the connection. Before
 it closes, it reads and discards a body of 64 KiB or less that `Content-Length`
 alone declares. This read stops after one second. Then the 503 reaches the client
 if the complete body arrives in that second. A larger, chunked or slower upload

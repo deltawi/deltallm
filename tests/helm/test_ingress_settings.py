@@ -186,10 +186,16 @@ def test_chart_accepts_numeric_string_batch_file_limit() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_chart_rejects_numeric_string_batch_file_limit_above_the_column() -> None:
+def test_chart_accepts_string_forms_that_the_application_reads() -> None:
+    # The application checks the range of a string value at startup.
     result = render(
-        "--set-string", "config.general_settings.embeddings_batch_max_file_bytes=2147483648"
+        "--set-string", "config.general_settings.embeddings_batch_max_file_bytes=52_428_800"
     )
+    assert result.returncode == 0, result.stderr
+
+
+def test_chart_rejects_integer_batch_file_limit_above_the_column() -> None:
+    result = render("--set", "config.general_settings.embeddings_batch_max_file_bytes=2147483648")
     assert result.returncode != 0
     assert "embeddings_batch_max_file_bytes" in result.stderr
 

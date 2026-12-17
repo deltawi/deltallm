@@ -493,10 +493,10 @@ async def test_file_upload_streams_without_buffering_or_charging_control_budget(
 
     async def app(_scope, wrapped_receive, send) -> None:
         nonlocal peak_upload_bytes
-        # Ingress must not read or buffer the body before calling the app, but it
-        # charges the declared Content-Length before the first read.
+        # Ingress must not read, buffer, or charge the body before the app reads
+        # it. The declared Content-Length is charged at the first read.
         assert receive_calls == 0
-        assert rt.upload_bytes == 10
+        assert rt.upload_bytes == 0
         while True:
             message = await wrapped_receive()
             seen_chunks.append(message["body"])
@@ -843,17 +843,22 @@ async def test_file_upload_wall_clock_deadline_closes_a_trickling_upload() -> No
     assert rt.control.active == 0
 
 
-async def test_declared_file_upload_reserves_budget_before_reading() -> None:
+async def test_declared_file_upload_reserves_budget_at_first_read() -> None:
     rt = IngressRuntime(
         IngressLimits(enabled=True, max_body_bytes=4, upload_max_active=2, upload_max_bytes=10),
         file_upload_max_bytes=8,
         file_upload_overhead_bytes=4,
     )
-    first_started, release_first = asyncio.Event(), asyncio.Event()
+    authenticating, read_body, release_body = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def first_receive() -> Message:
+        await release_body.wait()
+        return {"type": "http.request", "body": b"123456", "more_body": False}
 
     async def first_app(_scope, wrapped_receive, send) -> None:
-        first_started.set()
-        await release_first.wait()
+        # The route authenticates before it reads the body.
+        authenticating.set()
+        await read_body.wait()
         message = await wrapped_receive()
         assert message["body"] == b"123456"
         await send({"type": "http.response.start", "status": 200, "headers": []})
@@ -863,15 +868,26 @@ async def test_declared_file_upload_reserves_budget_before_reading() -> None:
     first_task = asyncio.create_task(
         IngressMiddleware(first_app)(
             scope(rt, "/v1/files", headers=[(b"content-length", b"6")]),
-            AsyncMock(return_value={"type": "http.request", "body": b"123456", "more_body": False}),
+            first_receive,
             first_send,
         )
     )
     try:
-        await asyncio.wait_for(first_started.wait(), 1)
-        # The first upload has read nothing, but its declared size is charged.
+        await asyncio.wait_for(authenticating.wait(), 1)
+        # A slow auth check does not hold byte budget.
+        assert rt.upload_bytes == 0
+        read_body.set()
+        for _ in range(100):
+            if rt.upload_bytes:
+                break
+            await asyncio.sleep(0)
+        # The first upload has received nothing, but its declared size is charged.
         assert rt.upload_bytes == 6
-        second_app, second_receive, second_send = AsyncMock(), AsyncMock(), AsyncMock()
+        second_receive, second_send = AsyncMock(), AsyncMock()
+
+        async def second_app(_scope, wrapped_receive, _send) -> None:
+            await wrapped_receive()
+
         await IngressMiddleware(second_app)(
             scope(rt, "/v1/files", headers=[(b"content-length", b"6")]),
             second_receive,
@@ -881,16 +897,16 @@ async def test_declared_file_upload_reserves_budget_before_reading() -> None:
         assert start["status"] == 503
         assert (b"connection", b"close") in start["headers"]
         assert json.loads(body["body"])["error"]["code"] == "gateway_ingress_buffer_full"
-        second_app.assert_not_called()
         second_receive.assert_not_called()
         assert rt.upload_bytes == 6
-        release_first.set()
+        release_body.set()
         await first_task
         assert first_send.await_args_list[0].args[0]["status"] == 200
         assert rt.upload_bytes == 0
         assert rt.control.active == 0
     finally:
-        release_first.set()
+        read_body.set()
+        release_body.set()
         first_task.cancel()
         await asyncio.gather(first_task, return_exceptions=True)
 

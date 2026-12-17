@@ -82,3 +82,25 @@ async def test_rotated_master_key_is_rejected() -> None:
     with pytest.raises(HTTPException) as exc:
         await recheck_request_api_key(request)
     assert exc.value.status_code == 401
+
+
+@pytest.mark.parametrize(
+    ("expires", "allowed"),
+    [
+        ("2000-01-01T00:00:00Z", False),
+        ("2000-01-01T00:00:00", False),
+        ("2999-01-01T00:00:00+00:00", True),
+        (None, True),
+    ],
+)
+async def test_custom_hook_principal_expiry_is_checked_again(expires, allowed) -> None:
+    custom = SimpleNamespace(authenticate=AsyncMock())
+    auth = UserAPIKeyAuth(api_key="custom", expires=expires, metadata={"auth_source": "api_key"})
+    request = _request(validator="fallback", auth=auth, token="one-use", custom_auth_manager=custom)
+    if allowed:
+        assert await recheck_request_api_key(request) is auth
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await recheck_request_api_key(request)
+        assert exc.value.status_code == 401
+    custom.authenticate.assert_not_awaited()

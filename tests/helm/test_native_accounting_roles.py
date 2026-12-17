@@ -301,3 +301,21 @@ def test_native_worker_hpa_uses_both_terminal_and_reporting_pressure():
             "accountingWorker.autoscaling.oldestEventAge.metricName=legacy_age",
         )
     )
+
+
+def test_native_roles_skip_the_upload_scratch_check():
+    # Native accounting roles do not serve /v1/files.
+    documents = _render(
+        *arguments(
+            "--set",
+            "config.general_settings.embeddings_batch_enabled=true",
+            "--set",
+            "config.general_settings.gateway_ingress_enabled=true",
+            "--set",
+            "accountingRequest.config.general_settings.gateway_ingress_upload_max_bytes=314572800",
+        )
+    )
+    general = _config_yaml(
+        _by_kind_and_name(documents, "ConfigMap", "deltallm-accounting-request-config")
+    )["general_settings"]
+    assert general["gateway_ingress_upload_max_bytes"] == 314572800

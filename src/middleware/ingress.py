@@ -101,8 +101,10 @@ class _StreamingUploadBody:
 
     The upload holds a byte charge until the request ends because the multipart
     parser and storage keep spooled copies on local disk until then. A declared
-    Content-Length is charged before the first read, so concurrent uploads cannot
-    each fill part of the budget and all fail. Each receive has an idle deadline
+    Content-Length is charged when the route first reads the body, before any
+    body byte arrives, so concurrent uploads cannot each fill part of the budget
+    and all fail. Authentication runs before that read, so a slow auth check
+    does not hold byte budget. Each receive has an idle deadline
     (body_timeout_seconds) and the whole body has a wall-clock deadline
     (upload_timeout_seconds), so slow links can finish a large file, but a slow
     or stalled client cannot keep an upload slot without limit.
@@ -113,6 +115,7 @@ class _StreamingUploadBody:
         self.expected_length: int | None = None
         self.size = 0
         self.reserved = 0
+        self.declared = 0
         self.rejection: tuple[int, str] | None = None
         self.disconnected = False
         self.complete = False
@@ -134,6 +137,12 @@ class _StreamingUploadBody:
         async def wrapped() -> Message:
             if self.complete:
                 return await receive()
+            if self.declared > self.reserved:
+                try:
+                    self.reserve(self.declared - self.reserved)
+                except IngressBufferFull:
+                    self.rejection = (503, "gateway_ingress_buffer_full")
+                    raise
             loop = asyncio.get_running_loop()
             deadline = self.start()
             idle_deadline = loop.time() + self.runtime.limits.body_timeout_seconds
@@ -279,15 +288,16 @@ class IngressMiddleware:
                 )
                 return
             if not _has_transfer_encoding(scope):
-                # Charge the declared size before any read. Two uploads that fit
-                # alone must not both start, fill the budget, and both fail.
-                try:
-                    body.reserve(length)
-                except IngressBufferFull:
+                # Charge the declared size at the first read, before any body
+                # byte arrives. Two uploads that fit alone must not both start,
+                # fill the budget, and both fail.
+                if length > runtime.limits.upload_max_bytes:
+                    # The declared size can never fit the upload budget.
                     await _reject(
                         scope, receive, send, 503, "gateway_ingress_buffer_full", close=True
                     )
                     return
+                body.declared = length
         body.expected_length = length
         response_started = False
 
