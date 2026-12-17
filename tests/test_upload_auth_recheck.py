@@ -66,6 +66,7 @@ async def test_expired_jwt_is_rejected(expired) -> None:
         metadata={"auth_source": "jwt", "jwt_claims": {"exp": expired()}},
     )
     request = _request(validator="fallback", auth=auth, token="jwt")
+    request.state.auth_jwt_builtin = True
     with pytest.raises(HTTPException) as exc:
         await recheck_request_api_key(request)
     assert exc.value.status_code == 401
@@ -142,3 +143,14 @@ async def test_jwt_from_a_custom_hook_is_not_sent_to_the_builtin_validator() -> 
     )
     assert await recheck_request_api_key(request) is auth
     jwt_handler.validate_token.assert_not_awaited()
+
+
+async def test_custom_hook_jwt_uses_the_hook_expiry_not_the_raw_exp_claim() -> None:
+    # The hook accepted the token with clock skew and returned a later expiry.
+    auth = UserAPIKeyAuth(
+        api_key="custom",
+        expires="2999-01-01T00:00:00Z",
+        metadata={"auth_source": "jwt", "jwt_claims": {"exp": time.time() - 30}},
+    )
+    request = _request(validator="fallback", auth=auth, token="other-issuer")
+    assert await recheck_request_api_key(request) is auth

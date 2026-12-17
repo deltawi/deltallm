@@ -242,3 +242,19 @@ def test_chart_checks_upload_scratch_space_when_the_ingress_flag_is_removed() ->
     )
     assert result.returncode != 0
     assert "gateway_ingress_upload_max_bytes" in result.stderr
+
+
+def test_chart_uses_application_defaults_for_removed_permit_counts() -> None:
+    # 100 + 0 + 16 + 4 (default health permits) + 4 upload permits = 124.
+    result = render(
+        "--set",
+        "dependencyCapacity.extended.enabled=true",
+        "--set",
+        "config.general_settings.gateway_ingress_enabled=true",
+        "--set",
+        "config.general_settings.gateway_ingress_health_max_active=null",
+        "--set",
+        "dependencyCapacity.extended.fileDescriptors.inboundConnectionsPerProcess=120",
+    )
+    assert result.returncode != 0
+    assert "inbound connection allocation" in result.stderr

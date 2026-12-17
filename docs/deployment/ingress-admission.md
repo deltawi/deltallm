@@ -112,8 +112,9 @@ buffer:
   `exp` claim and its signing key. It uses its cached signing keys, as for other
   requests. A custom authentication hook runs only once, because a hook can
   consume a one-use credential. The route compares the `expires` value that the
-  hook returned with the current time. Return `expires` as an ISO 8601 time or
-  as Unix seconds. An ISO 8601 time without a time zone is read as UTC. An
+  hook returned with the current time. Return `expires` as a string: an ISO 8601
+  time, such as `"2026-12-31T23:00:00Z"`, or Unix seconds, such as
+  `"1798758000"`. An ISO 8601 time without a time zone is read as UTC. An
   `expires` value that the route cannot read gets 401. A custom hook cannot revoke its credential during an upload,
   which can take up to `upload_timeout_seconds`. Make the hook return `expires`
   to limit how long its credential stays valid. A custom hook must not read the

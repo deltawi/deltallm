@@ -154,7 +154,10 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
         return auth
     key_service: KeyService | None = getattr(request.app.state, "key_service", None)
     if validator != "key_service" or key_service is None:
-        _require_unexpired_jwt(auth)
+        if getattr(request.state, "auth_jwt_builtin", False):
+            # A custom hook can accept a JWT with its own rules, such as clock
+            # skew; its `expires` value is checked instead.
+            _require_unexpired_jwt(auth)
         _require_unexpired_principal(auth)
         await _revalidate_jwt(request, raw_key)
         await _require_active_organization(request, auth)
