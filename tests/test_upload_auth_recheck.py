@@ -93,6 +93,7 @@ async def test_rotated_master_key_is_rejected() -> None:
         ("946684800", False),
         ("32503680000", True),
         ("next week", False),
+        ("", False),
         (None, True),
     ],
 )

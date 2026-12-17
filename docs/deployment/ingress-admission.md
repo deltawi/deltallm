@@ -168,7 +168,9 @@ copy of the file in `/tmp`. The Helm chart mounts a 512 MiB `/tmp` volume on API
 and batch worker pods. For each of these roles where batch and ingress are
 enabled, the chart fails if `2 x processes per pod x upload_max_bytes` is more
 than 448 MiB. The chart checks the API, batch worker, accounting worker, and
-accounting request roles. It does not check accounting roles in `local_journal`
+accounting request roles. If a role has no `gateway_ingress_enabled` value, the
+chart counts its upload settings, because an environment variable can enable
+ingress at startup. It does not check accounting roles in `local_journal`
 mode, because they run a separate application without `/v1/files`. It cannot check settings that the database changes at
 startup, and it does not read pod `ephemeral-storage` limits. If you set a pod
 `ephemeral-storage` limit, make it larger than the `/tmp` use above plus logs and

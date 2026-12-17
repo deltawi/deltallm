@@ -228,3 +228,17 @@ def test_chart_reads_a_string_false_batch_flag_as_off() -> None:
         "config.general_settings.gateway_ingress_upload_max_bytes=419430400",
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_chart_checks_upload_scratch_space_when_the_ingress_flag_is_removed() -> None:
+    # The environment can enable ingress at startup when the chart sets no flag.
+    result = render(
+        "--set",
+        "config.general_settings.embeddings_batch_enabled=true",
+        "--set",
+        "config.general_settings.gateway_ingress_enabled=null",
+        "--set",
+        "config.general_settings.gateway_ingress_upload_max_bytes=419430400",
+    )
+    assert result.returncode != 0
+    assert "gateway_ingress_upload_max_bytes" in result.stderr

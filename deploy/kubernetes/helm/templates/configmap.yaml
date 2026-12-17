@@ -193,7 +193,8 @@ Native accounting roles (local_journal) run a separate application without
 {{- /* Read string flags as the application does, so "false" is off. */ -}}
 {{- $falseWords := list "" "false" "0" "f" "n" "no" "off" -}}
 {{- $batchOn := not (has (lower (toString (default false (get $roleGeneral "embeddings_batch_enabled")))) $falseWords) -}}
-{{- $ingressOn := not (has (lower (toString (default false (get $roleGeneral "gateway_ingress_enabled")))) $falseWords) -}}
+{{- /* A removed (null) ingress flag can still be enabled by the environment at startup. */ -}}
+{{- $ingressOn := or (not (hasKey $roleGeneral "gateway_ingress_enabled")) (not (has (lower (toString (default false (get $roleGeneral "gateway_ingress_enabled")))) $falseWords)) -}}
 {{- if and $batchOn $ingressOn -}}
 {{- $uploadBudget := int64 (default 234881024 (get $roleGeneral "gateway_ingress_upload_max_bytes")) -}}
 {{- if gt (mul 2 (int64 (index $uploadRole 2)) $uploadBudget) 469762048 -}}

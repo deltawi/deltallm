@@ -185,7 +185,7 @@ async def _revalidate_jwt(request: Request, raw_key: str) -> None:
 
 def _require_unexpired_principal(auth: UserAPIKeyAuth) -> None:
     # A custom hook can return a short-lived principal with an expiry time.
-    if not auth.expires:
+    if auth.expires is None:
         return
     value = auth.expires.strip()
     try:
