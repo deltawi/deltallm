@@ -493,9 +493,10 @@ async def test_file_upload_streams_without_buffering_or_charging_control_budget(
 
     async def app(_scope, wrapped_receive, send) -> None:
         nonlocal peak_upload_bytes
-        # Ingress must not read or buffer the body before calling the app.
+        # Ingress must not read or buffer the body before calling the app, but it
+        # charges the declared Content-Length before the first read.
         assert receive_calls == 0
-        assert rt.upload_bytes == 0
+        assert rt.upload_bytes == 10
         while True:
             message = await wrapped_receive()
             seen_chunks.append(message["body"])
@@ -638,6 +639,8 @@ async def test_file_upload_enforces_streaming_size_budget_and_length(
     start, body = [call.args[0] for call in send.await_args_list]
     assert start["status"] == status
     assert json.loads(body["body"])["error"]["code"] == code
+    # Unread body bytes remain, so ingress closes the connection.
+    assert (b"connection", b"close") in start["headers"]
     assert rt.upload_bytes == 0
     assert rt.control.active == 0
     assert gauge._value.get() == before
@@ -645,7 +648,7 @@ async def test_file_upload_enforces_streaming_size_budget_and_length(
 
 async def test_concurrent_file_uploads_bound_upload_bytes_without_leaking() -> None:
     rt = IngressRuntime(
-        IngressLimits(enabled=True, max_body_bytes=4, control_max_active=2, upload_max_bytes=10),
+        IngressLimits(enabled=True, max_body_bytes=4, upload_max_active=2, upload_max_bytes=10),
         file_upload_max_bytes=8,
         file_upload_overhead_bytes=4,
     )
@@ -689,11 +692,12 @@ async def test_concurrent_file_uploads_bound_upload_bytes_without_leaking() -> N
         assert json.loads(body["body"])["error"]["code"] == "gateway_ingress_buffer_full"
         # The rejected second upload releases its 4 bytes; the first keeps its 6 bytes.
         assert rt.upload_bytes == 6
-        assert rt.control.active == 1
+        assert rt.upload.active == 1
+        assert rt.control.active == 0
         release_first.set()
         await first_task
         assert rt.upload_bytes == 0
-        assert rt.control.active == 0
+        assert rt.upload.active == rt.control.active == 0
     finally:
         release_first.set()
         first_task.cancel()
@@ -766,3 +770,237 @@ async def test_file_upload_termination_releases_every_owned_resource(termination
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_file_upload_idle_deadline_resets_on_each_chunk() -> None:
+    # The whole upload takes longer than body_timeout_seconds, but no single
+    # wait does, so a slow but active link can finish a large file.
+    rt = IngressRuntime(
+        IngressLimits(
+            enabled=True,
+            max_body_bytes=4,
+            upload_max_bytes=64,
+            body_timeout_seconds=0.05,
+            upload_timeout_seconds=5,
+        ),
+        file_upload_max_bytes=32,
+        file_upload_overhead_bytes=4,
+    )
+    chunks = [b"12"] * 6
+    calls = 0
+
+    async def receive() -> Message:
+        nonlocal calls
+        await asyncio.sleep(0.02)
+        calls += 1
+        return {"type": "http.request", "body": chunks[calls - 1], "more_body": calls < 6}
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        while True:
+            message = await wrapped_receive()
+            if not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    send = AsyncMock()
+    await IngressMiddleware(app)(scope(rt, "/v1/files"), receive, send)
+    assert send.await_args_list[0].args[0]["status"] == 200
+    assert calls == 6
+    assert rt.upload_bytes == 0
+    assert rt.control.active == 0
+
+
+async def test_file_upload_wall_clock_deadline_closes_a_trickling_upload() -> None:
+    rt = IngressRuntime(
+        IngressLimits(
+            enabled=True,
+            max_body_bytes=4,
+            upload_max_bytes=1024,
+            body_timeout_seconds=1,
+            upload_timeout_seconds=0.05,
+        ),
+        file_upload_max_bytes=512,
+        file_upload_overhead_bytes=4,
+    )
+
+    async def receive() -> Message:
+        await asyncio.sleep(0.01)
+        return {"type": "http.request", "body": b"1", "more_body": True}
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        while True:
+            await wrapped_receive()
+
+    send = AsyncMock()
+    async with asyncio.timeout(1):
+        await IngressMiddleware(app)(scope(rt, "/v1/files"), receive, send)
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 408
+    assert (b"connection", b"close") in start["headers"]
+    assert json.loads(body["body"])["error"]["code"] == "gateway_request_body_timeout"
+    assert rt.upload_bytes == 0
+    assert rt.control.active == 0
+
+
+async def test_declared_file_upload_reserves_budget_before_reading() -> None:
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, upload_max_active=2, upload_max_bytes=10),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    first_started, release_first = asyncio.Event(), asyncio.Event()
+
+    async def first_app(_scope, wrapped_receive, send) -> None:
+        first_started.set()
+        await release_first.wait()
+        message = await wrapped_receive()
+        assert message["body"] == b"123456"
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    first_send = AsyncMock()
+    first_task = asyncio.create_task(
+        IngressMiddleware(first_app)(
+            scope(rt, "/v1/files", headers=[(b"content-length", b"6")]),
+            AsyncMock(return_value={"type": "http.request", "body": b"123456", "more_body": False}),
+            first_send,
+        )
+    )
+    try:
+        await asyncio.wait_for(first_started.wait(), 1)
+        # The first upload has read nothing, but its declared size is charged.
+        assert rt.upload_bytes == 6
+        second_app, second_receive, second_send = AsyncMock(), AsyncMock(), AsyncMock()
+        await IngressMiddleware(second_app)(
+            scope(rt, "/v1/files", headers=[(b"content-length", b"6")]),
+            second_receive,
+            second_send,
+        )
+        start, body = [call.args[0] for call in second_send.await_args_list]
+        assert start["status"] == 503
+        assert (b"connection", b"close") in start["headers"]
+        assert json.loads(body["body"])["error"]["code"] == "gateway_ingress_buffer_full"
+        second_app.assert_not_called()
+        second_receive.assert_not_called()
+        assert rt.upload_bytes == 6
+        release_first.set()
+        await first_task
+        assert first_send.await_args_list[0].args[0]["status"] == 200
+        assert rt.upload_bytes == 0
+        assert rt.control.active == 0
+    finally:
+        release_first.set()
+        first_task.cancel()
+        await asyncio.gather(first_task, return_exceptions=True)
+
+
+async def test_upload_slots_are_separate_from_control_slots() -> None:
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, control_max_active=1, upload_max_active=1),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    upload_started, finish_upload = asyncio.Event(), asyncio.Event()
+
+    async def upload_app(_scope, wrapped_receive, send) -> None:
+        upload_started.set()
+        await finish_upload.wait()
+        await wrapped_receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    upload_task = asyncio.create_task(
+        IngressMiddleware(upload_app)(
+            scope(rt, "/v1/files"),
+            AsyncMock(return_value={"type": "http.request", "body": b"1", "more_body": False}),
+            AsyncMock(),
+        )
+    )
+    try:
+        await asyncio.wait_for(upload_started.wait(), 1)
+        assert rt.upload.active == 1
+        assert rt.control.active == 0
+        # A second upload is rejected at once and closes its connection.
+        second_app, second_receive, second_send = AsyncMock(), AsyncMock(), AsyncMock()
+        await IngressMiddleware(second_app)(scope(rt, "/v1/files"), second_receive, second_send)
+        start, body = [call.args[0] for call in second_send.await_args_list]
+        assert start["status"] == 503
+        assert (b"connection", b"close") in start["headers"]
+        assert json.loads(body["body"])["error"]["code"] == "gateway_ingress_full"
+        second_app.assert_not_called()
+        second_receive.assert_not_called()
+        # The control slot is still free for batch status and admin requests.
+        control_app = AsyncMock()
+        await IngressMiddleware(control_app)(
+            scope(rt, "/v1/batches"),
+            AsyncMock(return_value={"type": "http.request", "body": b"{}"}),
+            AsyncMock(),
+        )
+        control_app.assert_awaited_once()
+        finish_upload.set()
+        await upload_task
+        assert rt.upload.active == rt.control.active == 0
+    finally:
+        finish_upload.set()
+        upload_task.cancel()
+        await asyncio.gather(upload_task, return_exceptions=True)
+
+
+async def test_final_upload_chunk_after_total_deadline_is_rejected() -> None:
+    rt = IngressRuntime(
+        IngressLimits(
+            enabled=True,
+            max_body_bytes=4,
+            upload_max_bytes=64,
+            body_timeout_seconds=1,
+            upload_timeout_seconds=0.03,
+        ),
+        file_upload_max_bytes=32,
+        file_upload_overhead_bytes=4,
+    )
+    calls = 0
+
+    async def receive() -> Message:
+        nonlocal calls
+        calls += 1
+        return {"type": "http.request", "body": b"12", "more_body": calls < 2}
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        await wrapped_receive()
+        # A slow spool write between reads uses the total deadline.
+        await asyncio.sleep(0.05)
+        await wrapped_receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+
+    send = AsyncMock()
+    await IngressMiddleware(app)(scope(rt, "/v1/files"), receive, send)
+    assert send.await_args_list[0].args[0]["status"] == 408
+    assert rt.upload_bytes == 0
+    assert rt.upload.active == 0
+
+
+async def test_early_route_response_closes_connection_with_unread_upload() -> None:
+    rt = IngressRuntime(IngressLimits(enabled=True, max_body_bytes=4))
+
+    async def app(_scope, _receive, send) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 401,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    send, receive = AsyncMock(), AsyncMock()
+    await IngressMiddleware(app)(
+        scope(rt, "/v1/files", headers=[(b"content-length", b"8")]), receive, send
+    )
+    start = send.await_args_list[0].args[0]
+    assert start["status"] == 401
+    assert (b"connection", b"close") in start["headers"]
+    assert (b"content-type", b"application/json") in start["headers"]
+    receive.assert_not_called()
+    assert rt.upload_bytes == 0
+    assert rt.upload.active == 0

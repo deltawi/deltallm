@@ -1,0 +1,84 @@
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from fastapi import HTTPException
+from starlette.requests import Request
+
+from src.middleware.auth import recheck_request_api_key
+from src.models.errors import AuthenticationError
+from src.models.responses import UserAPIKeyAuth
+
+pytestmark = [pytest.mark.hermetic, pytest.mark.asyncio]
+
+
+def _request(*, validator: str, auth: UserAPIKeyAuth, token: str, **app_state) -> Request:
+    app = SimpleNamespace(state=SimpleNamespace(**app_state))
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/files",
+            "headers": [(b"authorization", f"Bearer {token}".encode())],
+            "app": app,
+        }
+    )
+    request.state.user_api_key = auth
+    request.state.auth_validator = validator
+    return request
+
+
+async def test_key_service_key_is_validated_again() -> None:
+    key_service = SimpleNamespace(validate_key=AsyncMock(side_effect=AuthenticationError()))
+    auth = UserAPIKeyAuth(api_key="hash", metadata={"auth_source": "api_key"})
+    request = _request(validator="key_service", auth=auth, token="sk-1", key_service=key_service)
+    with pytest.raises(HTTPException) as exc:
+        await recheck_request_api_key(request)
+    assert exc.value.status_code == 401
+    key_service.validate_key.assert_awaited_once_with("sk-1")
+
+
+async def test_custom_hook_is_not_called_again_and_key_service_is_not_used() -> None:
+    key_service = SimpleNamespace(validate_key=AsyncMock())
+    custom = SimpleNamespace(authenticate=AsyncMock())
+    auth = UserAPIKeyAuth(
+        api_key="custom", metadata={"auth_source": "api_key", "api_key_scope_id": "x"}
+    )
+    request = _request(
+        validator="fallback",
+        auth=auth,
+        token="one-use",
+        key_service=key_service,
+        custom_auth_manager=custom,
+    )
+    assert await recheck_request_api_key(request) is auth
+    key_service.validate_key.assert_not_awaited()
+    custom.authenticate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("expired", [lambda: time.time() - 1, lambda: str(int(time.time()) - 1)])
+async def test_expired_jwt_is_rejected(expired) -> None:
+    auth = UserAPIKeyAuth(
+        api_key="jwt:u",
+        metadata={"auth_source": "jwt", "jwt_claims": {"exp": expired()}},
+    )
+    request = _request(validator="fallback", auth=auth, token="jwt")
+    with pytest.raises(HTTPException) as exc:
+        await recheck_request_api_key(request)
+    assert exc.value.status_code == 401
+
+
+async def test_rotated_master_key_is_rejected() -> None:
+    auth = UserAPIKeyAuth(api_key="master_key", metadata={"auth_source": "master_key"})
+    request = _request(
+        validator="master_key",
+        auth=auth,
+        token="sk-old-master",
+        settings=SimpleNamespace(master_key="sk-new-master"),
+    )
+    with pytest.raises(HTTPException) as exc:
+        await recheck_request_api_key(request)
+    assert exc.value.status_code == 401

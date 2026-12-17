@@ -142,6 +142,8 @@ class DeploymentCapacityContract:
             + ingress.max_waiters
             + ingress.control_max_active
             + ingress.health_max_active
+            # Upload permits exist only when ingress admission runs, as in Helm.
+            + (ingress.upload_max_active if ingress.enabled else 0)
             + realtime.max_connections
         )
         if self.report.file_descriptors.inbound_connections_per_process < admitted:

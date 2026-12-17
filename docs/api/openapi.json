@@ -306,20 +306,6 @@
         "title": "Body_audio_transcriptions_v1_audio_transcriptions_post",
         "type": "object"
       },
-      "Body_create_file_v1_files_post": {
-        "properties": {
-          "file": {
-            "contentMediaType": "application/octet-stream",
-            "title": "File",
-            "type": "string"
-          }
-        },
-        "required": [
-          "file"
-        ],
-        "title": "Body_create_file_v1_files_post",
-        "type": "object"
-      },
       "Body_upload_ui_branding_asset_ui_api_branding_assets__asset_key__put": {
         "properties": {
           "file": {
@@ -47993,7 +47979,16 @@
           "content": {
             "multipart/form-data": {
               "schema": {
-                "$ref": "#/components/schemas/Body_create_file_v1_files_post"
+                "properties": {
+                  "file": {
+                    "contentMediaType": "application/octet-stream",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "file"
+                ],
+                "type": "object"
               }
             }
           },

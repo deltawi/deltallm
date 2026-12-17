@@ -374,13 +374,132 @@ async def test_unauthenticated_file_upload_returns_401_and_releases_upload_bytes
         ),
         Settings(),
     )
+    yielded = 0
+
+    async def body():
+        nonlocal yielded
+        for _ in range(4):
+            yielded += 1
+            yield b"x" * 1024
+
     response = await client.post(
         "/v1/files",
-        files={"file": ("batch.jsonl", b"x" * 2048, "application/jsonl")},
-        data={"purpose": "batch"},
+        headers={"Content-Type": "multipart/form-data; boundary=unused"},
+        content=body(),
     )
     assert response.status_code == 401
+    # Authentication runs before the multipart parser reads or spools the body.
+    assert yielded == 0
     assert service.uploads == []
     rt = test_app.state.ingress_runtime
     assert rt.upload_bytes == 0
     assert rt.control.active == 0
+
+
+async def test_file_upload_with_batch_disabled_returns_404_before_reading_body(
+    test_app, client
+) -> None:
+    test_app.state.batch_service = None
+    initialize_ingress(test_app, GeneralSettings(gateway_ingress_enabled=True), Settings())
+    yielded = 0
+
+    async def body():
+        nonlocal yielded
+        yielded += 1
+        yield b"x" * 1024
+
+    response = await client.post(
+        "/v1/files",
+        headers={
+            "Authorization": f"Bearer {test_app.state._test_key}",
+            "Content-Type": "multipart/form-data; boundary=unused",
+        },
+        content=body(),
+    )
+    assert response.status_code == 404
+    assert yielded == 0
+    rt = test_app.state.ingress_runtime
+    assert rt.upload_bytes == 0
+    assert rt.control.active == 0
+
+
+async def test_file_upload_without_file_field_returns_validation_error(test_app, client) -> None:
+    service = _RecordingUploadBatchService(max_file_bytes=4096)
+    test_app.state.batch_service = service
+    initialize_ingress(test_app, GeneralSettings(gateway_ingress_enabled=True), Settings())
+    response = await client.post(
+        "/v1/files",
+        headers={"Authorization": f"Bearer {test_app.state._test_key}"},
+        files={"other": ("batch.jsonl", b"{}", "application/jsonl")},
+    )
+    # Same OpenAI error envelope as the earlier File() parameter.
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == "file"
+    assert service.uploads == []
+    assert test_app.state.ingress_runtime.upload_bytes == 0
+
+
+async def test_file_upload_rejects_more_than_one_file(test_app, client) -> None:
+    service = _RecordingUploadBatchService(max_file_bytes=4096)
+    test_app.state.batch_service = service
+    initialize_ingress(test_app, GeneralSettings(gateway_ingress_enabled=True), Settings())
+    response = await client.post(
+        "/v1/files",
+        headers={"Authorization": f"Bearer {test_app.state._test_key}"},
+        files=[
+            ("file", ("a.jsonl", b"{}", "application/jsonl")),
+            ("file", ("b.jsonl", b"{}", "application/jsonl")),
+        ],
+    )
+    assert response.status_code == 400, response.text
+    assert service.uploads == []
+
+
+async def test_key_revoked_during_upload_cannot_create_file(test_app, client) -> None:
+    from src.models.errors import AuthenticationError
+
+    service = _RecordingUploadBatchService(max_file_bytes=4096)
+    test_app.state.batch_service = service
+    initialize_ingress(test_app, GeneralSettings(gateway_ingress_enabled=True), Settings())
+    key_service = test_app.state.key_service
+    validate_key = key_service.validate_key
+    revoked = False
+
+    async def validate_unless_revoked(raw_key):  # noqa: ANN001, ANN202
+        if revoked:
+            raise AuthenticationError()
+        return await validate_key(raw_key)
+
+    key_service.validate_key = validate_unless_revoked
+    boundary = b"----deltallmrevoked"
+    head = (
+        b"--"
+        + boundary
+        + b'\r\nContent-Disposition: form-data; name="file"; filename="b.jsonl"\r\n'
+        + b"Content-Type: application/jsonl\r\n\r\n"
+    )
+    tail = b'{"custom_id":"1"}\r\n--' + boundary + b"--\r\n"
+
+    async def body():
+        nonlocal revoked
+        yield head
+        # The key is revoked after authentication and before the body ends.
+        revoked = True
+        yield tail
+
+    try:
+        response = await client.post(
+            "/v1/files",
+            headers={
+                "Authorization": f"Bearer {test_app.state._test_key}",
+                "Content-Type": f"multipart/form-data; boundary={boundary.decode()}",
+            },
+            content=body(),
+        )
+    finally:
+        key_service.validate_key = validate_key
+    assert response.status_code == 401, response.text
+    assert service.uploads == []
+    rt = test_app.state.ingress_runtime
+    assert rt.upload_bytes == 0
+    assert rt.upload.active == 0

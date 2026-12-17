@@ -20,7 +20,6 @@ from src.ingress import (
     IngressInvalidContentLength,
     IngressRuntime,
     ingress_class,
-    is_file_upload_request,
 )
 from src.metrics.admission import (
     ingress_active,
@@ -98,49 +97,69 @@ class _BufferedBody:
 
 
 class _StreamingUploadBody:
-    """Stream file upload chunks without buffering the whole body in memory."""
+    """Stream file upload chunks without buffering the whole body in memory.
+
+    The upload holds a byte charge until the request ends because the multipart
+    parser and storage keep spooled copies on local disk until then. A declared
+    Content-Length is charged before the first read, so concurrent uploads cannot
+    each fill part of the budget and all fail. Each receive has an idle deadline
+    (body_timeout_seconds) and the whole body has a wall-clock deadline
+    (upload_timeout_seconds), so slow links can finish a large file, but a slow
+    or stalled client cannot keep an upload slot without limit.
+    """
 
     def __init__(self, runtime: IngressRuntime) -> None:
         self.runtime = runtime
         self.expected_length: int | None = None
         self.size = 0
+        self.reserved = 0
         self.rejection: tuple[int, str] | None = None
         self.disconnected = False
-        self._body_complete = False
+        self.complete = False
         self._deadline: float | None = None
+
+    def start(self) -> float:
+        """Start the total upload deadline and return it as an event-loop time."""
+        if self._deadline is None:
+            self._deadline = (
+                asyncio.get_running_loop().time() + self.runtime.limits.upload_timeout_seconds
+            )
+        return self._deadline
+
+    def reserve(self, size: int) -> None:
+        self.runtime.reserve_upload_bytes(size)
+        self.reserved += size
 
     def wrap(self, receive: Receive) -> Receive:
         async def wrapped() -> Message:
-            if self._body_complete:
+            if self.complete:
                 return await receive()
-            if self._deadline is None:
-                self._deadline = (
-                    asyncio.get_running_loop().time() + self.runtime.limits.body_timeout_seconds
-                )
+            loop = asyncio.get_running_loop()
+            deadline = self.start()
+            idle_deadline = loop.time() + self.runtime.limits.body_timeout_seconds
             try:
-                async with asyncio.timeout_at(self._deadline):
+                async with asyncio.timeout_at(min(idle_deadline, deadline)):
                     message = await receive()
             except TimeoutError as exc:
                 self.rejection = (408, "gateway_request_body_timeout")
                 raise IngressBodyTimeout from exc
             if message["type"] == "http.disconnect":
-                self._body_complete = True
+                self.complete = True
                 self.disconnected = True
                 return message
             if message["type"] != "http.request":
                 return message
-            chunk = message.get("body", b"")
-            chunk_len = len(chunk)
+            chunk_len = len(message.get("body", b""))
             if self.size + chunk_len > self.runtime.file_upload_max_body_bytes:
                 self.rejection = (413, "gateway_request_body_too_large")
                 raise IngressBodyLimit
-            if chunk_len:
+            if self.size + chunk_len > self.reserved:
                 try:
-                    self.runtime.reserve_upload_bytes(chunk_len)
+                    self.reserve(self.size + chunk_len - self.reserved)
                 except IngressBufferFull:
                     self.rejection = (503, "gateway_ingress_buffer_full")
                     raise
-                self.size += chunk_len
+            self.size += chunk_len
             more_body = bool(message.get("more_body", False))
             if self.expected_length is not None and (
                 self.size > self.expected_length
@@ -148,16 +167,22 @@ class _StreamingUploadBody:
             ):
                 self.rejection = (400, "invalid_content_length")
                 raise IngressInvalidContentLength
+            if loop.time() >= deadline:
+                # Time spent between receives, such as spooling a part to disk,
+                # also counts against the total upload deadline.
+                self.rejection = (408, "gateway_request_body_timeout")
+                raise IngressBodyTimeout
             if not more_body:
-                self._body_complete = True
+                self.complete = True
             return message
 
         return wrapped
 
     def close(self) -> None:
-        if self.size:
-            self.runtime.release_upload_bytes(self.size)
-            self.size = 0
+        if self.reserved:
+            self.runtime.release_upload_bytes(self.reserved)
+        self.reserved = 0
+        self.size = 0
 
 
 class IngressMiddleware:
@@ -173,9 +198,7 @@ class IngressMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        route_path = get_route_path(scope)
-        method = scope.get("method", "")
-        allocation = ingress_class(route_path, method)
+        allocation = ingress_class(get_route_path(scope), scope.get("method", ""))
         lifecycle: ProcessLifecycle | None = getattr(
             getattr(application, "state", None), "process_lifecycle", None
         )
@@ -201,11 +224,19 @@ class IngressMiddleware:
                 perf_counter() - started
             )
         if outcome == "rejected":
-            await _reject(scope, receive, send, 503, "gateway_ingress_full")
+            await _reject(
+                scope,
+                receive,
+                send,
+                503,
+                "gateway_ingress_full",
+                close=allocation == IngressClass.UPLOAD,
+            )
             return
-        file_upload = is_file_upload_request(route_path, method)
         body: _BufferedBody | _StreamingUploadBody = (
-            _StreamingUploadBody(runtime) if file_upload else _BufferedBody(runtime, allocation)
+            _StreamingUploadBody(runtime)
+            if allocation == IngressClass.UPLOAD
+            else _BufferedBody(runtime, allocation)
         )
         ingress_active.labels(allocation.value).inc()
         try:
@@ -243,14 +274,20 @@ class IngressMiddleware:
             return
         if length is not None:
             if length > runtime.file_upload_max_body_bytes:
-                await _reject(scope, receive, send, 413, "gateway_request_body_too_large")
+                await _reject(
+                    scope, receive, send, 413, "gateway_request_body_too_large", close=True
+                )
                 return
-            if (
-                not _has_transfer_encoding(scope)
-                and runtime.upload_bytes + length > runtime.limits.upload_max_bytes
-            ):
-                await _reject(scope, receive, send, 503, "gateway_ingress_buffer_full")
-                return
+            if not _has_transfer_encoding(scope):
+                # Charge the declared size before any read. Two uploads that fit
+                # alone must not both start, fill the budget, and both fail.
+                try:
+                    body.reserve(length)
+                except IngressBufferFull:
+                    await _reject(
+                        scope, receive, send, 503, "gateway_ingress_buffer_full", close=True
+                    )
+                    return
         body.expected_length = length
         response_started = False
 
@@ -262,6 +299,25 @@ class IngressMiddleware:
                 return
             if message["type"] == "http.response.start":
                 response_started = True
+                if (
+                    not body.complete
+                    and _declares_body(scope)
+                    and scope.get("http_version", "1.1").startswith("1.")
+                ):
+                    # The route answered (for example 401 or 404) before it read
+                    # the upload. Close the connection so unread body bytes cannot
+                    # keep the socket open after ingress releases its slot.
+                    message = {
+                        **message,
+                        "headers": [
+                            *[
+                                (key, value)
+                                for key, value in message.get("headers", [])
+                                if key.lower() != b"connection"
+                            ],
+                            (b"connection", b"close"),
+                        ],
+                    }
             await send(message)
 
         try:
@@ -281,7 +337,10 @@ class IngressMiddleware:
             if response_started:
                 raise RuntimeError("upload rejection occurred after response started")
             status_code, code = body.rejection
-            await _reject(scope, receive, send, status_code, code)
+            # Close the connection when unread body bytes remain. Otherwise a
+            # client that trickles the rest of the body can keep the socket open
+            # after ingress releases its slot.
+            await _reject(scope, receive, send, status_code, code, close=not body.complete)
 
     async def _admitted(
         self,
@@ -336,6 +395,16 @@ def _content_length(scope: Scope) -> int | None:
     return int(values[0])
 
 
+def _declares_body(scope: Scope) -> bool:
+    if _has_transfer_encoding(scope):
+        return True
+    try:
+        length = _content_length(scope)
+    except ValueError:
+        return True
+    return bool(length)
+
+
 def _has_transfer_encoding(scope: Scope) -> bool:
     return any(key.lower() == b"transfer-encoding" for key, _ in scope.get("headers", ()))
 
@@ -377,6 +446,7 @@ async def _reject(
     code: str,
     *,
     discard: DrainingDiscardSlots | None = None,
+    close: bool = False,
 ) -> None:
     allocation = ingress_class(get_route_path(scope), scope.get("method", ""))
     # When every slot is in use, reject at once with the previous close behavior.
@@ -391,7 +461,7 @@ async def _reject(
     # For a valid retryable HTTP/1.1 request, the server parser discards that body
     # under its existing idle deadline. Invalid framing and HTTP/1.0 still close.
     if scope.get("http_version", "1.1").startswith("1.") and (
-        status != 503 or scope.get("http_version", "1.1") != "1.1" or code == DRAINING_CODE
+        close or status != 503 or scope.get("http_version", "1.1") != "1.1" or code == DRAINING_CODE
     ):
         # A draining pod closes the connection so a keep-alive client, such as
         # an API pod calling the accounting request role, reconnects to a pod

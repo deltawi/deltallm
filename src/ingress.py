@@ -19,13 +19,18 @@ DRAINING_CODE = "gateway_draining"
 # Multipart boundaries, part headers, and form fields around an uploaded file.
 FILE_UPLOAD_MULTIPART_OVERHEAD_BYTES = 64 * 1024
 DEFAULT_FILE_UPLOAD_MAX_BYTES = 52_428_800
-UPLOAD_ALLOCATION = "upload"
 
 
 class IngressClass(StrEnum):
     INFERENCE = "inference"
     CONTROL = "control"
     HEALTH = "health"
+    # POST /v1/files: streamed to disk with its own slots and byte budget, so
+    # long uploads cannot take the control slots that admin and batch use.
+    UPLOAD = "upload"
+
+
+UPLOAD_ALLOCATION = IngressClass.UPLOAD.value
 
 
 INFERENCE_PATHS = frozenset(
@@ -64,11 +69,9 @@ def ingress_class(path: str, method: str) -> IngressClass:
         return IngressClass.HEALTH
     if method == "POST" and path in INFERENCE_PATHS:
         return IngressClass.INFERENCE
+    if method == "POST" and path in FILE_UPLOAD_PATHS:
+        return IngressClass.UPLOAD
     return IngressClass.CONTROL
-
-
-def is_file_upload_request(path: str, method: str) -> bool:
-    return method == "POST" and path.rstrip("/") in FILE_UPLOAD_PATHS
 
 
 @dataclass(frozen=True)
@@ -83,7 +86,9 @@ class IngressLimits:
     health_max_active: int = 4
     control_max_active: int = 16
     control_max_buffered_bytes: int = 64 * 1024 * 1024
-    upload_max_bytes: int = 256 * 1024 * 1024
+    upload_max_active: int = 4
+    upload_max_bytes: int = 224 * 1024 * 1024
+    upload_timeout_seconds: float = 300.0
 
     @classmethod
     def from_settings(cls, general: Any, environment: Any) -> IngressLimits:
@@ -127,6 +132,7 @@ class IngressRuntime:
         )
         self.health = BoundedCapacityGate(concurrency=limits.health_max_active, max_waiters=0)
         self.control = BoundedCapacityGate(concurrency=limits.control_max_active, max_waiters=0)
+        self.upload = BoundedCapacityGate(concurrency=limits.upload_max_active, max_waiters=0)
         self._buffered_bytes = {allocation: 0 for allocation in IngressClass}
         self._upload_bytes = 0
 
@@ -143,6 +149,7 @@ class IngressRuntime:
             IngressClass.INFERENCE: self.requests,
             IngressClass.CONTROL: self.control,
             IngressClass.HEALTH: self.health,
+            IngressClass.UPLOAD: self.upload,
         }[allocation]
 
     def reserve_bytes(self, size: int, allocation: IngressClass = IngressClass.INFERENCE) -> None:
@@ -163,6 +170,8 @@ class IngressRuntime:
         ingress_bytes.labels(allocation.value).dec(size)
 
     def reserve_upload_bytes(self, size: int) -> None:
+        if size <= 0:
+            return
         if self._upload_bytes + size > self.limits.upload_max_bytes:
             raise IngressBufferFull
         self._upload_bytes += size

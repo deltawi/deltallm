@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import time
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -94,6 +95,7 @@ async def _authenticate_request(
             is_master_key=True,
         )
         _attach_request_auth_context(request, auth)
+        request.state.auth_validator = "master_key"
         return auth
 
     key_service: KeyService | None = getattr(request.app.state, "key_service", None)
@@ -102,6 +104,7 @@ async def _authenticate_request(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Key service not configured"
         )
 
+    validator = "key_service"
     try:
         auth = await key_service.validate_key(raw_key)
     except OrganizationLifecycleUnavailable as exc:
@@ -115,9 +118,11 @@ async def _authenticate_request(
         auth = await _try_fallback_auth(request, raw_key)
         if auth is None:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        validator = "fallback"
 
     await _require_active_organization(request, auth)
     _attach_request_auth_context(request, auth)
+    request.state.auth_validator = validator
     return auth
 
 
@@ -126,6 +131,60 @@ async def require_api_key(
     authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> None:
     await authenticate_request(request, authorization=authorization)
+
+
+async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
+    """Check the request credential again during a long request.
+
+    A key that the key service accepted is validated by the key service again.
+    A master key is compared with the current master key. A JWT or custom hook
+    is not called a second time, because a hook can consume a one-use
+    credential; a JWT `exp` claim is checked against the current time. The
+    organization state is checked again for every principal.
+    """
+    auth = request.state.user_api_key
+    validator = getattr(request.state, "auth_validator", None)
+    authorization = request_authorization(request) or ""
+    raw_key = authorization.split(" ", 1)[1].strip() if " " in authorization else ""
+    if validator == "master_key":
+        if not _is_master_key(request, raw_key):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+        return auth
+    key_service: KeyService | None = getattr(request.app.state, "key_service", None)
+    if validator != "key_service" or key_service is None:
+        _require_unexpired_jwt(auth)
+        await _require_active_organization(request, auth)
+        return auth
+    try:
+        fresh = await key_service.validate_key(raw_key)
+    except OrganizationLifecycleUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Organization lifecycle state unavailable",
+        ) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    await _require_active_organization(request, fresh)
+    _attach_request_auth_context(request, fresh)
+    request.state.auth_validator = "key_service"
+    return fresh
+
+
+def _require_unexpired_jwt(auth: UserAPIKeyAuth) -> None:
+    metadata = auth.metadata if isinstance(auth.metadata, dict) else {}
+    if metadata.get("auth_source") != "jwt":
+        return
+    claims = metadata.get("jwt_claims")
+    expires_at = claims.get("exp") if isinstance(claims, dict) else None
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float, str)):
+        return
+    try:
+        # PyJWT also accepts a numeric string for exp.
+        expires = float(expires_at)
+    except ValueError:
+        return
+    if expires <= time.time():
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired")
 
 
 def auth_dependency() -> Depends:

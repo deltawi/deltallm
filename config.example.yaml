@@ -211,6 +211,11 @@ general_settings:
   # Reject overload before prompt, guardrail, and budget work. Size the limits from
   # docs/deployment/ingress-admission.md first. Restart.
   # gateway_ingress_enabled: true
+  # POST /v1/files streams to local disk with its own byte budget and deadline.
+  # Keep 2 x the budget below the API pod /tmp size. Restart.
+  # gateway_ingress_upload_max_active: 4
+  # gateway_ingress_upload_max_bytes: 234881024
+  # gateway_ingress_upload_timeout_seconds: 300.0
   #
   # Refuse requests that need Redis-backed limits while Redis is down (default
   # fail_open lets them through). Production uses fail_closed.

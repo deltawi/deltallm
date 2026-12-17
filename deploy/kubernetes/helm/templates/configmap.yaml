@@ -173,6 +173,25 @@ general_settings:
 {{- if $apiUsesS3WithoutBucket -}}
 {{- fail "embeddings_batch_s3_bucket is required when embeddings_batch_storage_backend=s3 and embeddings_batch_enabled=true" -}}
 {{- end -}}
+{{- /* POST /v1/files keeps a multipart spool and a storage spool of each upload in the
+pod's 512 MiB /tmp emptyDir. For each role that serves the API, keep 2 x the upload
+budget per process below 448 MiB, which leaves 64 MiB for other temporary files. */ -}}
+{{- $uploadRoles := list (list "api" $apiGeneral (default 1 .Values.dependencyCapacity.apiProcessesPerPod)) -}}
+{{- range $role := list (list "batchWorker" "deltallm.batchWorkerConfigYaml" "batchWorkerProcessesPerPod") (list "accountingWorker" "deltallm.accountingWorkerConfigYaml" "accountingWorkerProcessesPerPod") (list "accountingRequest" "deltallm.accountingRequestConfigYaml" "accountingRequestProcessesPerPod") -}}
+{{- if (get $.Values (index $role 0)).enabled -}}
+{{- $roleGeneral := default (dict) (get (include (index $role 1) $ | fromYaml) "general_settings") -}}
+{{- $uploadRoles = append $uploadRoles (list (index $role 0) $roleGeneral (default 1 (get $.Values.dependencyCapacity (index $role 2)))) -}}
+{{- end -}}
+{{- end -}}
+{{- range $uploadRole := $uploadRoles -}}
+{{- $roleGeneral := index $uploadRole 1 -}}
+{{- if and (get $roleGeneral "embeddings_batch_enabled") (get $roleGeneral "gateway_ingress_enabled") -}}
+{{- $uploadBudget := int64 (default 234881024 (get $roleGeneral "gateway_ingress_upload_max_bytes")) -}}
+{{- if gt (mul 2 (int64 (index $uploadRole 2)) $uploadBudget) 469762048 -}}
+{{- fail (printf "%s: 2 x processes per pod x gateway_ingress_upload_max_bytes must not exceed 448 MiB of the 512 MiB /tmp volume" (index $uploadRole 0)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- if .Values.batchWorker.enabled -}}
 {{- $workerConfig := include "deltallm.batchWorkerConfigYaml" . | fromYaml -}}
 {{- $workerGeneral := default (dict) (get $workerConfig "general_settings") -}}
