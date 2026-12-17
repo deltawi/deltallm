@@ -190,7 +190,11 @@ Native accounting roles (local_journal) run a separate application without
 {{- end -}}
 {{- range $uploadRole := $uploadRoles -}}
 {{- $roleGeneral := index $uploadRole 1 -}}
-{{- if and (get $roleGeneral "embeddings_batch_enabled") (get $roleGeneral "gateway_ingress_enabled") -}}
+{{- /* Read string flags as the application does, so "false" is off. */ -}}
+{{- $falseWords := list "" "false" "0" "f" "n" "no" "off" -}}
+{{- $batchOn := not (has (lower (toString (default false (get $roleGeneral "embeddings_batch_enabled")))) $falseWords) -}}
+{{- $ingressOn := not (has (lower (toString (default false (get $roleGeneral "gateway_ingress_enabled")))) $falseWords) -}}
+{{- if and $batchOn $ingressOn -}}
 {{- $uploadBudget := int64 (default 234881024 (get $roleGeneral "gateway_ingress_upload_max_bytes")) -}}
 {{- if gt (mul 2 (int64 (index $uploadRole 2)) $uploadBudget) 469762048 -}}
 {{- fail (printf "%s: 2 x processes per pod x gateway_ingress_upload_max_bytes must not exceed 448 MiB of the 512 MiB /tmp volume" (index $uploadRole 0)) -}}

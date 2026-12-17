@@ -32,8 +32,6 @@ class ProcessDescriptors(ReportModel):
     engine: Count
     engine_processes: Count
     pod: Count
-    # Upload permits whose spool descriptors the python budget includes.
-    upload_slots: Count = 0
 
 
 class RoleAllocation(ReportModel):

@@ -138,10 +138,11 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     """Check the request credential again during a long request.
 
     A key that the key service accepted is validated by the key service again.
-    A master key is compared with the current master key. A JWT or custom hook
-    is not called a second time, because a hook can consume a one-use
-    credential; a JWT `exp` claim is checked against the current time. The
-    organization state is checked again for every principal.
+    A master key is compared with the current master key. A JWT is validated
+    again by the built-in JWT validator. A custom hook is not called a second
+    time, because a hook can consume a one-use credential; the `expires` value
+    that it returned is checked against the current time. The organization
+    state is checked again for every principal.
     """
     auth = request.state.user_api_key
     validator = getattr(request.state, "auth_validator", None)
@@ -155,6 +156,7 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     if validator != "key_service" or key_service is None:
         _require_unexpired_jwt(auth)
         _require_unexpired_principal(auth)
+        await _revalidate_jwt(request, auth, raw_key)
         await _require_active_organization(request, auth)
         return auth
     try:
@@ -170,6 +172,16 @@ async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
     _attach_request_auth_context(request, fresh)
     request.state.auth_validator = "key_service"
     return fresh
+
+
+async def _revalidate_jwt(request: Request, auth: UserAPIKeyAuth, raw_key: str) -> None:
+    # The built-in JWT validator has no side effects, so it runs again. This
+    # rejects a token whose signing key the issuer removed during the upload.
+    metadata = auth.metadata if isinstance(auth.metadata, dict) else {}
+    jwt_handler = getattr(request.app.state, "jwt_auth_handler", None)
+    if metadata.get("auth_source") != "jwt" or jwt_handler is None:
+        return
+    await jwt_handler.validate_token(raw_key)
 
 
 def _require_unexpired_principal(auth: UserAPIKeyAuth) -> None:

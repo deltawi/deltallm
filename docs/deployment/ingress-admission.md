@@ -107,15 +107,15 @@ buffer:
   error before the gateway writes upload bytes to disk. After the body arrives,
   the route checks the key again before it writes the file, so a key that expires
   or is revoked during the upload cannot create a file. A key service key is
-  validated again, a master key is compared with the current master key, and a
-  JWT `exp` claim and the `expires` value that a custom hook returns are
-  compared with the current time. A custom hook expiry without a time zone is
-  read as UTC. JWT and custom
-  authentication hooks run only once, because a hook can consume a one-use
-  credential. Thus a custom hook cannot revoke its credential during an upload,
+  validated again, and a master key is compared with the current master key. The
+  built-in JWT validator checks a JWT again, including its `exp` claim and its
+  signing key. A custom authentication hook runs only once, because a hook can
+  consume a one-use credential. The route compares the `expires` value that the
+  hook returned with the current time. An `expires` value without a time zone is
+  read as UTC. A custom hook cannot revoke its credential during an upload,
   which can take up to `upload_timeout_seconds`. Make the hook return `expires`
-  to limit how long its credential stays valid. A custom hook must not read the request body on this route. Body
-  parse errors are not audited, as before.
+  to limit how long its credential stays valid. A custom hook must not read the
+  request body on this route. Body parse errors are not audited, as before.
 - The multipart parser spools large files to local disk. The request can have one
   file and at most 16 form fields. Text fields stay in memory, so each text field
   can have at most 64 KiB. A larger field gets 400.
@@ -152,8 +152,9 @@ buffer:
   send the body without this wait. If the connection resets after the client
   sent the full body, the result is unknown: the gateway can have stored the
   file. A retry can then create a second file with a different ID. This close
-  rule also applies when `gateway_ingress_enabled` is false, because the route
-  checks the API key before it reads the body.
+  rule and `upload_timeout_seconds` also apply when `gateway_ingress_enabled` is
+  false, because the route checks the API key before it reads the body. Without
+  admission, the upload has no permit, byte budget, or idle deadline.
 
 If ingress is enabled and `embeddings_batch_max_file_bytes` plus multipart
 overhead is larger than `upload_max_bytes`, startup logs a warning, because
@@ -183,8 +184,10 @@ permit to the Python file descriptor budget. Native accounting roles
 (`local_journal`) do not serve `/v1/files`, so the chart does not count upload
 permits for them. At startup, the gateway does the same inbound connection
 check with the effective settings, including settings that the database
-changes. Startup also fails if the effective `upload_max_active` is more than
-the upload permits that the chart counted in the file descriptor budget.
+changes. The file descriptor budget uses the chart values. If the database
+raises `upload_max_active`, also raise
+`dependencyCapacity.extended.fileDescriptors.otherPerProcess` by two
+for each extra permit.
 
 ## Handle local rejection
 

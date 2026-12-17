@@ -55,7 +55,7 @@
 {{- end -}}
 {{- $podFD := mul (add $pythonFD (mul $engines $engineFD)) $role.processesPerPod -}}
 {{- $maxPodFD = max $maxPodFD $podFD -}}
-{{- $_ := set $role "fileDescriptors" (dict "python" $pythonFD "engine" $engineFD "engineProcesses" $engines "pod" $podFD "uploadSlots" $uploadSlots) -}}
+{{- $_ := set $role "fileDescriptors" (dict "python" $pythonFD "engine" $engineFD "engineProcesses" $engines "pod" $podFD) -}}
 {{- if $e.enabled -}}
 {{- if gt $pythonFD (int $fd.processLimit) -}}{{- fail (printf "%s Python file descriptor budget exceeds declared process limit" $name) -}}{{- end -}}
 {{- if gt $engineFD (int $fd.engineLimit) -}}{{- fail (printf "%s Prisma file descriptor budget exceeds declared engine limit" $name) -}}{{- end -}}

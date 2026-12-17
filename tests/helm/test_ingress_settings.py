@@ -215,3 +215,16 @@ def test_chart_does_not_count_upload_permits_when_ingress_is_disabled() -> None:
         "config.general_settings.spend_ingestion_mode=outbox",
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_chart_reads_a_string_false_batch_flag_as_off() -> None:
+    # The application reads "false" as off, so no upload spool needs space.
+    result = render(
+        "--set-string",
+        "config.general_settings.embeddings_batch_enabled=false",
+        "--set",
+        "config.general_settings.gateway_ingress_enabled=true",
+        "--set",
+        "config.general_settings.gateway_ingress_upload_max_bytes=419430400",
+    )
+    assert result.returncode == 0, result.stderr

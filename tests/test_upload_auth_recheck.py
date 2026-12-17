@@ -104,3 +104,23 @@ async def test_custom_hook_principal_expiry_is_checked_again(expires, allowed) -
             await recheck_request_api_key(request)
         assert exc.value.status_code == 401
     custom.authenticate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_jwt_is_validated_again(valid) -> None:
+    rejected = HTTPException(status_code=401, detail="Invalid token: unknown kid")
+    jwt_handler = SimpleNamespace(
+        validate_token=AsyncMock(return_value={}) if valid else AsyncMock(side_effect=rejected)
+    )
+    auth = UserAPIKeyAuth(
+        api_key="jwt:u",
+        metadata={"auth_source": "jwt", "jwt_claims": {"exp": time.time() + 60}},
+    )
+    request = _request(validator="fallback", auth=auth, token="jwt", jwt_auth_handler=jwt_handler)
+    if valid:
+        assert await recheck_request_api_key(request) is auth
+    else:
+        with pytest.raises(HTTPException) as exc:
+            await recheck_request_api_key(request)
+        assert exc.value.status_code == 401
+    jwt_handler.validate_token.assert_awaited_once_with("jwt")

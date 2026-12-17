@@ -605,7 +605,7 @@ async def test_file_upload_declared_limits_reject_before_app(headers, status, co
     ("chunks", "headers", "status", "code"),
     [
         ([b"123456", b"7890123"], [], 413, "gateway_request_body_too_large"),
-        ([b"123456", b"78901"], [], 503, "gateway_ingress_buffer_full"),
+        ([b"123456", b"78901", b"2"], [], 503, "gateway_ingress_buffer_full"),
         ([b"1234"], [(b"content-length", b"3")], 400, "invalid_content_length"),
         ([b"12"], [(b"content-length", b"3")], 400, "invalid_content_length"),
     ],
@@ -644,6 +644,63 @@ async def test_file_upload_enforces_streaming_size_budget_and_length(
     assert rt.upload_bytes == 0
     assert rt.control.active == 0
     assert gauge._value.get() == before
+
+
+async def test_budget_rejection_of_the_last_chunk_keeps_the_connection() -> None:
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, upload_max_bytes=10),
+        file_upload_max_bytes=8,
+        file_upload_overhead_bytes=4,
+    )
+    receive = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": b"123456", "more_body": True},
+            {"type": "http.request", "body": b"78901", "more_body": False},
+        ]
+    )
+
+    async def app(_scope, wrapped_receive, _send) -> None:
+        while (await wrapped_receive()).get("more_body", False):
+            pass
+
+    send = AsyncMock()
+    await IngressMiddleware(app)(scope(rt, "/v1/files"), receive, send)
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 503
+    # The server read the whole body, so a retry can use the same connection.
+    assert (b"connection", b"close") not in start["headers"]
+    assert rt.upload_bytes == 0
+
+
+@pytest.mark.parametrize("stall", [False, True])
+async def test_upload_without_admission_keeps_the_total_deadline(stall) -> None:
+    rt = IngressRuntime(IngressLimits(enabled=False, upload_timeout_seconds=0.05))
+    reads = 0
+
+    async def receive() -> Message:
+        nonlocal reads
+        reads += 1
+        await asyncio.sleep(1 if stall else 0.03)
+        return {"type": "http.request", "body": b"1234", "more_body": True}
+
+    async def app(_scope, wrapped_receive, send) -> None:
+        try:
+            while True:
+                await wrapped_receive()
+        except Exception:
+            # Like the route, answer a failed body read with 400.
+            await send({"type": "http.response.start", "status": 400, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+    send = AsyncMock()
+    await IngressMiddleware(app)(
+        scope(rt, "/v1/files", headers=[(b"content-length", b"100")]), receive, send
+    )
+    start, body = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 408
+    assert (b"connection", b"close") in start["headers"]
+    assert json.loads(body["body"])["error"]["code"] == "gateway_request_body_timeout"
+    assert reads <= 3
 
 
 async def test_concurrent_file_uploads_bound_upload_bytes_without_leaking() -> None:

@@ -167,6 +167,9 @@ class _StreamingUploadBody:
                     self.reserve(self.size + chunk_len - self.reserved)
                 except IngressBufferFull:
                     self.rejection = (503, "gateway_ingress_buffer_full")
+                    # The server has no body bytes left to read after the last
+                    # chunk, so the 503 can keep the connection.
+                    self.complete = not message.get("more_body", False)
                     raise
             self.size += chunk_len
             more_body = bool(message.get("more_body", False))
@@ -216,7 +219,13 @@ class IngressMiddleware:
             return
         if runtime is None or not runtime.limits.enabled:
             if allocation == IngressClass.UPLOAD:
-                await _close_unread_upload(self.app, scope, receive, send)
+                await _close_unread_upload(
+                    self.app,
+                    scope,
+                    receive,
+                    send,
+                    None if runtime is None else runtime.limits.upload_timeout_seconds,
+                )
                 return
             await self.app(scope, receive, send)
             return
@@ -394,18 +403,42 @@ def _content_length(scope: Scope) -> int | None:
     return int(values[0])
 
 
-async def _close_unread_upload(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
-    """Close an upload connection that the route answers before the body ends.
+async def _close_unread_upload(
+    app: ASGIApp,
+    scope: Scope,
+    receive: Receive,
+    send: Send,
+    timeout_seconds: float | None,
+) -> None:
+    """Bound an upload without admission and close it if the body stays unread.
 
     The upload route checks the API key before it reads the body. Without
     admission, unread body bytes that arrive after a 401 would otherwise keep
-    an HTTP/1.1 connection open.
+    an HTTP/1.1 connection open. The total upload deadline also applies, so a
+    credential accepted before a slow upload is not used without a time limit.
     """
     complete = False
+    timed_out = False
+    response_started = False
+    deadline: float | None = None
 
     async def tracked_receive() -> Message:
-        nonlocal complete
-        message = await receive()
+        nonlocal complete, timed_out, deadline
+        if complete or timeout_seconds is None:
+            message = await receive()
+        else:
+            loop = asyncio.get_running_loop()
+            if deadline is None:
+                deadline = loop.time() + timeout_seconds
+            try:
+                async with asyncio.timeout_at(deadline):
+                    message = await receive()
+            except TimeoutError as exc:
+                timed_out = True
+                raise IngressBodyTimeout from exc
+            if message["type"] == "http.request" and loop.time() >= deadline:
+                timed_out = True
+                raise IngressBodyTimeout
         if message["type"] == "http.disconnect" or (
             message["type"] == "http.request" and not message.get("more_body", False)
         ):
@@ -413,11 +446,25 @@ async def _close_unread_upload(app: ASGIApp, scope: Scope, receive: Receive, sen
         return message
 
     async def tracked_send(message: Message) -> None:
-        if message["type"] == "http.response.start" and not complete and _unread_http1_body(scope):
-            message = _with_connection_close(message)
+        nonlocal response_started
+        if timed_out and not response_started:
+            # Ingress sends the timeout response once, as with admission on.
+            return
+        if message["type"] == "http.response.start":
+            response_started = True
+            if not complete and _unread_http1_body(scope):
+                message = _with_connection_close(message)
         await send(message)
 
-    await app(scope, tracked_receive, tracked_send)
+    try:
+        await app(scope, tracked_receive, tracked_send)
+    except IngressBodyTimeout:
+        if response_started:
+            raise
+    if timed_out:
+        if response_started:
+            raise RuntimeError("upload timeout occurred after response started")
+        await _reject(scope, receive, send, 408, "gateway_request_body_timeout", close=not complete)
 
 
 def _unread_http1_body(scope: Scope) -> bool:
