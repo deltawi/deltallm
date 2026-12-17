@@ -215,6 +215,9 @@ class IngressMiddleware:
             await _reject(scope, receive, send, 503, DRAINING_CODE, discard=self.draining_discard)
             return
         if runtime is None or not runtime.limits.enabled:
+            if allocation == IngressClass.UPLOAD:
+                await _close_unread_upload(self.app, scope, receive, send)
+                return
             await self.app(scope, receive, send)
             return
         gate = runtime.gate(allocation)
@@ -309,25 +312,11 @@ class IngressMiddleware:
                 return
             if message["type"] == "http.response.start":
                 response_started = True
-                if (
-                    not body.complete
-                    and _declares_body(scope)
-                    and scope.get("http_version", "1.1").startswith("1.")
-                ):
+                if not body.complete and _unread_http1_body(scope):
                     # The route answered (for example 401 or 404) before it read
                     # the upload. Close the connection so unread body bytes cannot
                     # keep the socket open after ingress releases its slot.
-                    message = {
-                        **message,
-                        "headers": [
-                            *[
-                                (key, value)
-                                for key, value in message.get("headers", [])
-                                if key.lower() != b"connection"
-                            ],
-                            (b"connection", b"close"),
-                        ],
-                    }
+                    message = _with_connection_close(message)
             await send(message)
 
         try:
@@ -403,6 +392,50 @@ def _content_length(scope: Scope) -> int | None:
     if len(values) != 1 or not values[0].isdigit() or len(values[0]) > 20:
         raise ValueError("invalid content length")
     return int(values[0])
+
+
+async def _close_unread_upload(app: ASGIApp, scope: Scope, receive: Receive, send: Send) -> None:
+    """Close an upload connection that the route answers before the body ends.
+
+    The upload route checks the API key before it reads the body. Without
+    admission, unread body bytes that arrive after a 401 would otherwise keep
+    an HTTP/1.1 connection open.
+    """
+    complete = False
+
+    async def tracked_receive() -> Message:
+        nonlocal complete
+        message = await receive()
+        if message["type"] == "http.disconnect" or (
+            message["type"] == "http.request" and not message.get("more_body", False)
+        ):
+            complete = True
+        return message
+
+    async def tracked_send(message: Message) -> None:
+        if message["type"] == "http.response.start" and not complete and _unread_http1_body(scope):
+            message = _with_connection_close(message)
+        await send(message)
+
+    await app(scope, tracked_receive, tracked_send)
+
+
+def _unread_http1_body(scope: Scope) -> bool:
+    return _declares_body(scope) and scope.get("http_version", "1.1").startswith("1.")
+
+
+def _with_connection_close(message: Message) -> Message:
+    return {
+        **message,
+        "headers": [
+            *[
+                (key, value)
+                for key, value in message.get("headers", [])
+                if key.lower() != b"connection"
+            ],
+            (b"connection", b"close"),
+        ],
+    }
 
 
 def _declares_body(scope: Scope) -> bool:

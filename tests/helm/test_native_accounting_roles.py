@@ -319,3 +319,20 @@ def test_native_roles_skip_the_upload_scratch_check():
         _by_kind_and_name(documents, "ConfigMap", "deltallm-accounting-request-config")
     )["general_settings"]
     assert general["gateway_ingress_upload_max_bytes"] == 314572800
+
+
+def test_native_roles_do_not_count_upload_permits():
+    # Native accounting roles have no /v1/files route and no upload spools.
+    documents = _render(
+        *arguments(
+            "--set",
+            "accountingRequest.config.general_settings.gateway_ingress_upload_max_active=8",
+        )
+    )
+    report = CapacityReport.model_validate_json(
+        _by_kind_and_name(documents, "ConfigMap", "deltallm-dependency-capacity")["data"][
+            "report.json"
+        ]
+    )
+    assert report.roles["accountingRequest"].file_descriptors.upload_slots == 0
+    assert report.roles["api"].file_descriptors.upload_slots == 4

@@ -455,6 +455,21 @@ async def test_file_upload_rejects_more_than_one_file(test_app, client) -> None:
     assert service.uploads == []
 
 
+async def test_file_upload_rejects_large_text_field(test_app, client) -> None:
+    # Text fields stay in memory, so each one is limited to 64 KiB.
+    service = _RecordingUploadBatchService(max_file_bytes=4096)
+    test_app.state.batch_service = service
+    initialize_ingress(test_app, GeneralSettings(gateway_ingress_enabled=True), Settings())
+    response = await client.post(
+        "/v1/files",
+        headers={"Authorization": f"Bearer {test_app.state._test_key}"},
+        data={"note": "x" * (64 * 1024 + 1)},
+        files={"file": ("a.jsonl", b"{}", "application/jsonl")},
+    )
+    assert response.status_code == 400, response.text
+    assert service.uploads == []
+
+
 async def test_key_revoked_during_upload_cannot_create_file(test_app, client) -> None:
     from src.models.errors import AuthenticationError
 

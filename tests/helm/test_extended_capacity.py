@@ -368,8 +368,12 @@ def test_startup_checks_http_admission_against_inbound_allocation_without_realti
         CapacityRuntimePolicy.from_general(AppConfig(general_settings=general).general_settings),
     )
     contract._validate_realtime_capacity(AppConfig(general_settings=general), Settings())
-    # A startup override, such as a database setting, can raise upload permits
-    # above the allocation that the chart sized.
-    raised = {**general, "gateway_ingress_upload_max_active": 32}
+    # A startup override, such as a database setting, can raise permits above
+    # the allocation that the chart sized.
+    raised = {**general, "gateway_ingress_max_active": 101}
     with pytest.raises(RuntimeError, match="HTTP admission exceeds"):
+        contract._validate_realtime_capacity(AppConfig(general_settings=raised), Settings())
+    assert allocation.roles["api"].file_descriptors.upload_slots == 4
+    raised = {**general, "gateway_ingress_upload_max_active": 5}
+    with pytest.raises(RuntimeError, match="Upload permits exceed the file descriptor"):
         contract._validate_realtime_capacity(AppConfig(general_settings=raised), Settings())

@@ -30,6 +30,8 @@ def _batch_service_or_404(request: Request):
 # batch availability check. A File() parameter would make FastAPI read and spool
 # the whole upload before it checks the API key.
 _UPLOAD_MAX_FORM_FIELDS = 16
+# Text fields stay in memory; the file part spools to disk.
+_UPLOAD_MAX_FIELD_BYTES = 64 * 1024
 _UPLOAD_OPENAPI: dict[str, Any] = {
     "requestBody": {
         "required": True,
@@ -56,7 +58,11 @@ async def _read_upload_form(request: Request) -> FormData:
     # parse here: a cancelled parse closes its spool on the event loop while a
     # worker thread can still hold the file for a write.
     try:
-        return await request.form(max_files=1, max_fields=_UPLOAD_MAX_FORM_FIELDS)
+        return await request.form(
+            max_files=1,
+            max_fields=_UPLOAD_MAX_FORM_FIELDS,
+            max_part_size=_UPLOAD_MAX_FIELD_BYTES,
+        )
     except StarletteHTTPException:
         raise
     except Exception as exc:

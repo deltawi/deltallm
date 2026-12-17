@@ -137,6 +137,9 @@ class DeploymentCapacityContract:
         ingress = IngressLimits.from_settings(config.general_settings, settings)
         if not realtime.enabled and not ingress.enabled:
             return
+        if ingress.enabled and ingress.upload_max_active > role.file_descriptors.upload_slots:
+            # Each upload permit can hold two spool file descriptors.
+            raise RuntimeError("Upload permits exceed the file descriptor allocation")
         admitted = (
             ingress.max_active
             + ingress.max_waiters

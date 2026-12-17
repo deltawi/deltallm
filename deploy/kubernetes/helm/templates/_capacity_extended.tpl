@@ -17,7 +17,8 @@
 {{- $minimal := and $native (has $name (list "accountingWorker" "accountingRequest")) -}}
 {{- $realtime := default (dict) (get $g "realtime") -}}
 {{- $uploadSlots := 0 -}}
-{{- if $g.gateway_ingress_enabled -}}{{- $uploadSlots = int (default 4 (get $g "gateway_ingress_upload_max_active")) -}}{{- end -}}
+{{/* Native accounting roles run a separate application without /v1/files. */}}
+{{- if and $g.gateway_ingress_enabled (not $minimal) -}}{{- $uploadSlots = int (default 4 (get $g "gateway_ingress_upload_max_active")) -}}{{- end -}}
 {{- $httpInbound := add $g.gateway_ingress_max_active $g.gateway_ingress_max_waiters $g.gateway_ingress_control_max_active $g.gateway_ingress_health_max_active $uploadSlots -}}
 {{- if and $e.enabled (get $realtime "enabled") -}}
 {{- $sockets := int (get $realtime "max_connections") -}}
@@ -54,7 +55,7 @@
 {{- end -}}
 {{- $podFD := mul (add $pythonFD (mul $engines $engineFD)) $role.processesPerPod -}}
 {{- $maxPodFD = max $maxPodFD $podFD -}}
-{{- $_ := set $role "fileDescriptors" (dict "python" $pythonFD "engine" $engineFD "engineProcesses" $engines "pod" $podFD) -}}
+{{- $_ := set $role "fileDescriptors" (dict "python" $pythonFD "engine" $engineFD "engineProcesses" $engines "pod" $podFD "uploadSlots" $uploadSlots) -}}
 {{- if $e.enabled -}}
 {{- if gt $pythonFD (int $fd.processLimit) -}}{{- fail (printf "%s Python file descriptor budget exceeds declared process limit" $name) -}}{{- end -}}
 {{- if gt $engineFD (int $fd.engineLimit) -}}{{- fail (printf "%s Prisma file descriptor budget exceeds declared engine limit" $name) -}}{{- end -}}

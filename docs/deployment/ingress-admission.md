@@ -112,10 +112,13 @@ buffer:
   compared with the current time. A custom hook expiry without a time zone is
   read as UTC. JWT and custom
   authentication hooks run only once, because a hook can consume a one-use
-  credential. A custom hook must not read the request body on this route. Body
+  credential. Thus a custom hook cannot revoke its credential during an upload,
+  which can take up to `upload_timeout_seconds`. Make the hook return `expires`
+  to limit how long its credential stays valid. A custom hook must not read the request body on this route. Body
   parse errors are not audited, as before.
 - The multipart parser spools large files to local disk. The request can have one
-  file and at most 16 form fields.
+  file and at most 16 form fields. Text fields stay in memory, so each text field
+  can have at most 64 KiB. A larger field gets 400.
 - The gateway enforces `embeddings_batch_max_file_bytes` plus 64 KiB of multipart
   overhead while it streams. `embeddings_batch_max_file_bytes` must not exceed
   2147483647, because the file size column is a 32-bit integer. The Helm
@@ -148,7 +151,9 @@ buffer:
   first body read arrives before the client sends the body. Some HTTP clients
   send the body without this wait. If the connection resets after the client
   sent the full body, the result is unknown: the gateway can have stored the
-  file. A retry can then create a second file with a different ID.
+  file. A retry can then create a second file with a different ID. This close
+  rule also applies when `gateway_ingress_enabled` is false, because the route
+  checks the API key before it reads the body.
 
 If ingress is enabled and `embeddings_batch_max_file_bytes` plus multipart
 overhead is larger than `upload_max_bytes`, startup logs a warning, because
@@ -174,9 +179,12 @@ bound concurrent batch creation spools.
 When `dependencyCapacity.extended.enabled` is true, the chart also checks that the
 ingress permits, including `upload_max_active`, fit in
 `inboundConnectionsPerProcess`, and it adds two file descriptors for each upload
-permit to the Python file descriptor budget. At startup, the gateway does the
-same inbound connection check with the effective settings, including settings
-that the database changes. Startup fails if the permits do not fit.
+permit to the Python file descriptor budget. Native accounting roles
+(`local_journal`) do not serve `/v1/files`, so the chart does not count upload
+permits for them. At startup, the gateway does the same inbound connection
+check with the effective settings, including settings that the database
+changes. Startup also fails if the effective `upload_max_active` is more than
+the upload permits that the chart counted in the file descriptor budget.
 
 ## Handle local rejection
 

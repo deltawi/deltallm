@@ -996,8 +996,11 @@ async def test_final_upload_chunk_after_total_deadline_is_rejected() -> None:
     assert rt.upload.active == 0
 
 
-async def test_early_route_response_closes_connection_with_unread_upload() -> None:
-    rt = IngressRuntime(IngressLimits(enabled=True, max_body_bytes=4))
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_early_route_response_closes_connection_with_unread_upload(enabled) -> None:
+    # The route checks the API key before it reads the upload, also when
+    # admission is off.
+    rt = IngressRuntime(IngressLimits(enabled=enabled, max_body_bytes=4))
 
     async def app(_scope, _receive, send) -> None:
         await send(
@@ -1020,3 +1023,21 @@ async def test_early_route_response_closes_connection_with_unread_upload() -> No
     receive.assert_not_called()
     assert rt.upload_bytes == 0
     assert rt.upload.active == 0
+
+
+async def test_upload_without_admission_keeps_connection_after_full_read() -> None:
+    rt = IngressRuntime(IngressLimits(enabled=False))
+
+    async def app(_scope, receive, send) -> None:
+        await receive()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+
+    send = AsyncMock()
+    receive = AsyncMock(return_value={"type": "http.request", "body": b"12345678"})
+    await IngressMiddleware(app)(
+        scope(rt, "/v1/files", headers=[(b"content-length", b"8")]), receive, send
+    )
+    start = send.await_args_list[0].args[0]
+    assert start["status"] == 200
+    assert (b"connection", b"close") not in start["headers"]
