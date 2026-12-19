@@ -131,22 +131,26 @@ class DeploymentCapacityContract:
         realtime = startup_setting(
             config.general_settings, settings, "realtime", RealtimeSettings()
         )
-        if not realtime.enabled:
-            return
         role = self.report.roles[self.settings.deployment_capacity_role]
-        if role.pools.auxiliary_http < 20 + realtime.max_connections:
+        if realtime.enabled and role.pools.auxiliary_http < 20 + realtime.max_connections:
             raise RuntimeError("Realtime upstream sockets exceed the auxiliary HTTP reserve")
         ingress = IngressLimits.from_settings(config.general_settings, settings)
+        if not realtime.enabled and not ingress.enabled:
+            return
         admitted = (
             ingress.max_active
             + ingress.max_waiters
             + ingress.control_max_active
             + ingress.health_max_active
-            + realtime.max_connections
+            # Upload permits exist only when ingress admission runs, as in Helm.
+            + (ingress.upload_max_active if ingress.enabled else 0)
+            + (realtime.max_connections if realtime.enabled else 0)
         )
         if self.report.file_descriptors.inbound_connections_per_process < admitted:
             raise RuntimeError(
                 "Realtime and HTTP admission exceed the inbound connection allocation"
+                if realtime.enabled
+                else "HTTP admission exceeds the inbound connection allocation"
             )
 
     def _validate_redis_domain(self, config: AppConfig, settings: Settings) -> None:

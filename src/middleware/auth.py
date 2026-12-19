@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hmac
+import time
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from fastapi import Depends, Header, HTTPException, Request, status
@@ -94,6 +96,7 @@ async def _authenticate_request(
             is_master_key=True,
         )
         _attach_request_auth_context(request, auth)
+        request.state.auth_validator = "master_key"
         return auth
 
     key_service: KeyService | None = getattr(request.app.state, "key_service", None)
@@ -102,6 +105,7 @@ async def _authenticate_request(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Key service not configured"
         )
 
+    validator = "key_service"
     try:
         auth = await key_service.validate_key(raw_key)
     except OrganizationLifecycleUnavailable as exc:
@@ -115,9 +119,11 @@ async def _authenticate_request(
         auth = await _try_fallback_auth(request, raw_key)
         if auth is None:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+        validator = "fallback"
 
     await _require_active_organization(request, auth)
     _attach_request_auth_context(request, auth)
+    request.state.auth_validator = validator
     return auth
 
 
@@ -126,6 +132,98 @@ async def require_api_key(
     authorization: str | None = Header(default=None, alias="Authorization"),
 ) -> None:
     await authenticate_request(request, authorization=authorization)
+
+
+async def recheck_request_api_key(request: Request) -> UserAPIKeyAuth:
+    """Check the request credential again during a long request.
+
+    A key that the key service accepted is validated by the key service again.
+    A master key is compared with the current master key. A JWT is validated
+    again by the built-in JWT validator. A custom hook is not called a second
+    time, because a hook can consume a one-use credential; the `expires` value
+    that it returned is checked against the current time. The organization
+    state is checked again for every principal.
+    """
+    auth = request.state.user_api_key
+    validator = getattr(request.state, "auth_validator", None)
+    authorization = request_authorization(request) or ""
+    raw_key = authorization.split(" ", 1)[1].strip() if " " in authorization else ""
+    if validator == "master_key":
+        if not _is_master_key(request, raw_key):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key")
+        return auth
+    key_service: KeyService | None = getattr(request.app.state, "key_service", None)
+    if validator != "key_service" or key_service is None:
+        if getattr(request.state, "auth_jwt_builtin", False):
+            # A custom hook can accept a JWT with its own rules, such as clock
+            # skew; its `expires` value is checked instead.
+            _require_unexpired_jwt(auth)
+        _require_unexpired_principal(auth)
+        await _revalidate_jwt(request, raw_key)
+        await _require_active_organization(request, auth)
+        return auth
+    try:
+        fresh = await key_service.validate_key(raw_key)
+    except OrganizationLifecycleUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Organization lifecycle state unavailable",
+        ) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    await _require_active_organization(request, fresh)
+    _attach_request_auth_context(request, fresh)
+    request.state.auth_validator = "key_service"
+    return fresh
+
+
+async def _revalidate_jwt(request: Request, raw_key: str) -> None:
+    # The built-in JWT validator has no side effects, so it runs again. This
+    # rejects a token whose signing key the issuer removed during the upload.
+    jwt_handler = getattr(request.app.state, "jwt_auth_handler", None)
+    if not getattr(request.state, "auth_jwt_builtin", False) or jwt_handler is None:
+        return
+    await jwt_handler.validate_token(raw_key)
+
+
+def _require_unexpired_principal(auth: UserAPIKeyAuth) -> None:
+    # A custom hook can return a short-lived principal with an expiry time.
+    if auth.expires is None:
+        return
+    value = auth.expires.strip()
+    try:
+        # ISO 8601 time, or Unix seconds.
+        expires = (
+            datetime.fromtimestamp(float(value), tz=UTC)
+            if value.replace(".", "", 1).isdigit()
+            else datetime.fromisoformat(value.replace("Z", "+00:00"))
+        )
+    except (ValueError, OverflowError, OSError) as exc:
+        # Fail closed: the principal states an expiry that cannot be read.
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid API key expiry"
+        ) from exc
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(tz=UTC):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key expired")
+
+
+def _require_unexpired_jwt(auth: UserAPIKeyAuth) -> None:
+    metadata = auth.metadata if isinstance(auth.metadata, dict) else {}
+    if metadata.get("auth_source") != "jwt":
+        return
+    claims = metadata.get("jwt_claims")
+    expires_at = claims.get("exp") if isinstance(claims, dict) else None
+    if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float, str)):
+        return
+    try:
+        # PyJWT also accepts a numeric string for exp.
+        expires = float(expires_at)
+    except ValueError:
+        return
+    if expires <= time.time():
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token expired")
 
 
 def auth_dependency() -> Depends:
@@ -149,6 +247,9 @@ async def _try_fallback_auth(request: HTTPConnection, raw_token: str) -> UserAPI
     if jwt_handler is not None:
         try:
             claims = await jwt_handler.validate_token(raw_token)
+            # A custom hook can also return auth_source="jwt"; only this
+            # validator's result is validated again after an upload.
+            request.state.auth_jwt_builtin = True
             return annotate_auth_metadata(
                 UserAPIKeyAuth(
                     api_key=f"jwt:{claims.get('user_id') or claims.get('email') or 'unknown'}",

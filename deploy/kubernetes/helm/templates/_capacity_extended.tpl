@@ -16,15 +16,24 @@
 {{- $native := eq $g.accounting_execution_mode "local_journal" -}}
 {{- $minimal := and $native (has $name (list "accountingWorker" "accountingRequest")) -}}
 {{- $realtime := default (dict) (get $g "realtime") -}}
+{{- $uploadSlots := 0 -}}
+{{/* Native accounting roles run a separate application without /v1/files. */}}
+{{- /* A removed (null) ingress flag can still be enabled by the environment at startup. */ -}}
+{{- $ingressOn := or $g.gateway_ingress_enabled (not (hasKey $g "gateway_ingress_enabled")) -}}
+{{- if and $ingressOn (not $minimal) -}}{{- $uploadSlots = int (default 4 (get $g "gateway_ingress_upload_max_active")) -}}{{- end -}}
+{{- /* A removed (null) permit count uses the application default. */ -}}
+{{- $httpInbound := add (default 100 $g.gateway_ingress_max_active) (default 0 $g.gateway_ingress_max_waiters) (default 16 $g.gateway_ingress_control_max_active) (default 4 $g.gateway_ingress_health_max_active) $uploadSlots -}}
 {{- if and $e.enabled (get $realtime "enabled") -}}
 {{- $sockets := int (get $realtime "max_connections") -}}
 {{- if lt (int $e.auxiliaryHttpConnectionsPerProcess) (add 20 $sockets) -}}
 {{- fail "Realtime upstream sockets must fit in the auxiliary HTTP reserve with the notification client" -}}
 {{- end -}}
-{{- $inbound := add $g.gateway_ingress_max_active $g.gateway_ingress_max_waiters $g.gateway_ingress_control_max_active $g.gateway_ingress_health_max_active $sockets -}}
-{{- if lt (int $fd.inboundConnectionsPerProcess) $inbound -}}
+{{- if lt (int $fd.inboundConnectionsPerProcess) (add $httpInbound $sockets) -}}
 {{- fail "Realtime and HTTP admission must fit in the inbound connection allocation" -}}
 {{- end -}}
+{{- /* Native accounting roles use the fixed limits of their own application. */}}
+{{- else if and $e.enabled $ingressOn (not $minimal) (lt (int $fd.inboundConnectionsPerProcess) $httpInbound) -}}
+{{- fail "HTTP admission must fit in the inbound connection allocation" -}}
 {{- end -}}
 {{- $engines := 2 -}}
 {{- if (default (dict) (get $g "external_auth")).enabled -}}
@@ -41,6 +50,8 @@
 {{- $p := $role.pools -}}
 {{/* Prisma's HTTPX client uses the default 100-connection ceiling per engine. */}}
 {{- $pythonFD := add $p.upstreamHttp $p.controlHttp $p.auxiliaryHttp $p.accountingHttp $p.redisCritical $p.redisCache (mul $engines 100) $fd.inboundConnectionsPerProcess $fd.otherPerProcess $fd.headroomPerProcess -}}
+{{/* Each admitted file upload can hold a multipart spool and a storage spool. */}}
+{{- $pythonFD = add $pythonFD (mul 2 $uploadSlots) -}}
 {{- $engineFD := add (max $g.db_pool_size $g.db_foreground_pool_size $g.telemetry_db_pool_size $g.telemetry_worker_db_pool_size) 100 $fd.otherPerProcess $fd.headroomPerProcess -}}
 {{- if $minimal -}}
 {{- $pythonFD = add $pythonFD $p.postgresql -}}

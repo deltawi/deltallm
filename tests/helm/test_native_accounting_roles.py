@@ -301,3 +301,53 @@ def test_native_worker_hpa_uses_both_terminal_and_reporting_pressure():
             "accountingWorker.autoscaling.oldestEventAge.metricName=legacy_age",
         )
     )
+
+
+def test_native_roles_skip_the_upload_scratch_check():
+    # Native accounting roles do not serve /v1/files.
+    documents = _render(
+        *arguments(
+            "--set",
+            "config.general_settings.embeddings_batch_enabled=true",
+            "--set",
+            "config.general_settings.gateway_ingress_enabled=true",
+            "--set",
+            "accountingRequest.config.general_settings.gateway_ingress_upload_max_bytes=314572800",
+        )
+    )
+    general = _config_yaml(
+        _by_kind_and_name(documents, "ConfigMap", "deltallm-accounting-request-config")
+    )["general_settings"]
+    assert general["gateway_ingress_upload_max_bytes"] == 314572800
+
+
+def test_native_roles_do_not_count_upload_permits():
+    # Native accounting roles have no /v1/files route and no upload spools.
+    def python_descriptors(*changes):
+        documents = _render(*arguments(*changes))
+        report = CapacityReport.model_validate_json(
+            _by_kind_and_name(documents, "ConfigMap", "deltallm-dependency-capacity")["data"][
+                "report.json"
+            ]
+        )
+        return report.roles["accountingRequest"].file_descriptors.python
+
+    assert python_descriptors() == python_descriptors(
+        "--set",
+        "accountingRequest.config.general_settings.gateway_ingress_upload_max_active=8",
+    )
+
+
+def test_native_roles_skip_the_http_inbound_check_of_the_api_settings():
+    # The API fits 80 + 16 + 4 + 4 permits. Native roles use fixed limits.
+    documents = _render(
+        *arguments(
+            "--set",
+            "config.general_settings.gateway_ingress_max_active=80",
+            "--set",
+            "accountingRequest.config.general_settings.gateway_ingress_max_active=100",
+            "--set",
+            "dependencyCapacity.extended.fileDescriptors.inboundConnectionsPerProcess=104",
+        )
+    )
+    assert _by_kind_and_name(documents, "ConfigMap", "deltallm-dependency-capacity")

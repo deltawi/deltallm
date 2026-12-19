@@ -313,3 +313,66 @@ async def test_draining_rejection_skips_the_discard_when_every_slot_is_in_use(mo
             assert not requests
     finally:
         await _stop(server, serving, sock, holder)
+
+
+async def test_streaming_file_upload_rejection_returns_413_and_releases_budget():
+    from src.ingress import IngressLimits, IngressRuntime
+
+    rt = IngressRuntime(
+        IngressLimits(enabled=True, max_body_bytes=4, upload_max_bytes=64),
+        file_upload_max_bytes=16,
+        file_upload_overhead_bytes=8,
+    )
+    application = SimpleNamespace(state=SimpleNamespace(ingress_runtime=rt))
+    started = asyncio.Event()
+
+    async def downstream(scope, receive, send):
+        if scope["type"] == "lifespan":
+            assert (await receive())["type"] == "lifespan.startup"
+            await send({"type": "lifespan.startup.complete"})
+            started.set()
+            assert (await receive())["type"] == "lifespan.shutdown"
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+        while True:
+            message = await receive()
+            if not message.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = IngressMiddleware(downstream)
+
+    async def app(scope, receive, send):
+        scope["app"] = application
+        await middleware(scope, receive, send)
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(
+        uvicorn.Config(app, http="h11", lifespan="on", access_log=False, timeout_keep_alive=1)
+    )
+    serving = asyncio.create_task(server.serve(sockets=[sock]))
+    writer = None
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            while not server.started:
+                await asyncio.sleep(0)
+            reader, writer = await asyncio.open_connection(*sock.getsockname())
+            # Send chunked upload larger than file_upload_max_body_bytes (24 bytes).
+            writer.write(
+                b"POST /v1/files HTTP/1.1\r\nHost: fixture\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"10\r\n" + b"a" * 16 + b"\r\n"
+                b"10\r\n" + b"b" * 16 + b"\r\n"
+                b"0\r\n\r\n"
+            )
+            await writer.drain()
+            status, headers, body = await read_response(reader)
+            assert status == 413
+            assert headers["connection"] == "close"
+            assert json.loads(body)["error"]["code"] == "gateway_request_body_too_large"
+            assert rt.upload_bytes == 0
+            assert rt.control.active == 0
+    finally:
+        await _stop(server, serving, sock, writer)

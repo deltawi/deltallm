@@ -88,6 +88,11 @@ _STARTUP_ONLY_GENERAL_SETTINGS = (
             "budget_alert_ttl_seconds",
             "gateway_ingress_control_max_active",
             "gateway_ingress_control_max_buffered_bytes",
+            "gateway_ingress_upload_max_active",
+            "gateway_ingress_upload_max_bytes",
+            "gateway_ingress_upload_timeout_seconds",
+            # Ingress and the batch service read the file limit at startup.
+            "embeddings_batch_max_file_bytes",
             "auth_fallback_max_active",
             "auth_fallback_max_waiters",
             "auth_fallback_queue_timeout_ms",

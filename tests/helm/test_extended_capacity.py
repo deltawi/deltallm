@@ -349,3 +349,27 @@ def test_production_profile_renders_without_provider_quotas_until_strict_checks_
     strict = _render_without_quotas("values-production.yaml", "values-production-strict.yaml")
     assert strict.returncode != 0
     assert "explicit providerDomains" in strict.stderr
+
+
+def test_startup_checks_http_admission_against_inbound_allocation_without_realtime():
+    allocation = report(
+        "--set",
+        "dependencyCapacity.extended.enabled=true",
+        "--set",
+        "config.general_settings.gateway_ingress_enabled=true",
+        "--set",
+        # 100 inference + 16 control + 4 health + 4 upload permits.
+        "dependencyCapacity.extended.fileDescriptors.inboundConnectionsPerProcess=124",
+    )
+    general = {"gateway_ingress_enabled": True}
+    contract = DeploymentCapacityContract(
+        DeploymentCapacitySettings(),
+        allocation,
+        CapacityRuntimePolicy.from_general(AppConfig(general_settings=general).general_settings),
+    )
+    contract._validate_realtime_capacity(AppConfig(general_settings=general), Settings())
+    # A startup override, such as a database setting, can raise permits above
+    # the allocation that the chart sized.
+    raised = {**general, "gateway_ingress_max_active": 101}
+    with pytest.raises(RuntimeError, match="HTTP admission exceeds"):
+        contract._validate_realtime_capacity(AppConfig(general_settings=raised), Settings())
