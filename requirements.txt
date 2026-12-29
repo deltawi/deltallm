@@ -133,7 +133,7 @@ typing-inspection==0.4.5
     #   pydantic-settings
 urllib3==2.8.1
     # via botocore
-uvicorn==0.54.0
+uvicorn==0.57.0
     # via deltallm-core-api
 uvloop==0.24.0 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'
     # via uvicorn
