@@ -16,7 +16,7 @@ asyncpg==0.31.0
     # via deltallm-core-api
 boto3==1.44.0
     # via deltallm-core-api
-botocore==1.44.23
+botocore==1.45.6
     # via
     #   boto3
     #   s3transfer
@@ -43,7 +43,7 @@ h11==0.16.0
     #   uvicorn
 httpcore==1.0.9
     # via httpx
-httpcore2==2.16.0
+httpcore2==2.18.1
     # via deltallm-core-api
 httptools==0.9.0
     # via uvicorn
@@ -133,7 +133,7 @@ typing-inspection==0.4.5
     #   pydantic-settings
 urllib3==2.8.1
     # via botocore
-uvicorn==0.57.0
+uvicorn==0.58.0
     # via deltallm-core-api
 uvloop==0.24.0 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'
     # via uvicorn
