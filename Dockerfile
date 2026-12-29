@@ -2,7 +2,7 @@
 # Base images are written out in each FROM line (not ARGs) so Dependabot can
 # update the tag and digest together.
 
-FROM --platform=$BUILDPLATFORM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS frontend
+FROM --platform=$BUILDPLATFORM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS frontend
 WORKDIR /app/ui
 COPY ui/package.json ui/package-lock.json ./
 ENV NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=false
@@ -10,8 +10,8 @@ RUN --mount=type=cache,target=/root/.npm npm ci --prefer-offline
 COPY ui/ ./
 RUN npm run build
 
-FROM node:22.23.5-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS node-runtime
-FROM python:3.11.18-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 AS base
+FROM node:22.24.0-bookworm-slim@sha256:c88745c2d38bc82ba20d2bdfdb18423b1d2b8968dbcfc6dbae140044ed14b31e AS node-runtime
+FROM python:3.11.18-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254 AS base
 WORKDIR /app
 # `apt-get upgrade` pulls Debian security fixes released after the base image was
 # built. A cached layer would keep old packages, so release builds pass the UTC
