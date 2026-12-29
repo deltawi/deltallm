@@ -35,6 +35,14 @@ idle connections and keepalive expiry. Defaults stay at 500 connections and
 same proxy pools as before. Admission and total request deadlines still bound
 queued work. HTTP/2 stays disabled and transport retries stay at zero.
 
+Stay on 2.16.0 for now. From 2.17, the pool checks an idle socket for a
+provider disconnect only when a request selects it. When that socket closes
+while the pool is full, a later request can take the freed slot, and the first
+request then fails with a pool timeout. 2.18.4 fixes three slot leaks that
+2.16.0 still has: a failed TLS handshake through a proxy, a cancelled TLS
+handshake and a cancelled response close. Move to a release that has those
+fixes and keeps the first request's slot during idle-socket recovery.
+
 ## Failure and compatibility contracts
 
 Translate transport failures to their most specific HTTPX exception. In
