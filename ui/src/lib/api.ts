@@ -963,7 +963,7 @@ export const keys = {
       sort_by?: KeySortKey; sort_direction?: KeySortDirection; limit?: number; offset?: number;
     },
     signal?: AbortSignal,
-  ) => apiFetch<Paginated<ApiKey>>(withQuery('/ui/api/keys', params), { signal }),
+  ) => apiFetch<Paginated<ApiKey> & { native_balances?: boolean }>(withQuery('/ui/api/keys', params), { signal }),
   create: (payload: object, signal?: AbortSignal) => apiFetch<ApiKey & { raw_key: string }>('/ui/api/keys', { method: 'POST', json: payload, signal }),
   update: (tokenHash: string, payload: object, signal?: AbortSignal) =>
     apiFetch<ApiKey>(`/ui/api/keys/${encodeURIComponent(tokenHash)}`, { method: 'PUT', json: payload, signal }),

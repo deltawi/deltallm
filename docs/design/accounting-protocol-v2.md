@@ -289,18 +289,19 @@ Migration `20270101210200_accounting_scope_usage_totals` adds the read function
 any more. A lifetime total reads the month rollups. A period total reads the day
 rollups, adds the facts of the first partial UTC day, and subtracts the facts from the
 period end to the end of its UTC day. One projection statement writes each fact and its
-rollups, so the two totals are equal. Each row comparison starts with the scope column.
-Only the index of that scope can serve it. Thus the traffic of one tenant does not
-increase the read of another tenant.
+rollups, so the two totals are equal. A period that starts and ends at 00:00 UTC reads
+no facts. Each part requires the order of the scope column, and sorts are disabled in
+the function. Only the index that starts with this column gives that order. Thus the
+traffic of one tenant does not increase the read of another tenant.
 
 A current legacy balance already contains the charges that the compatibility projector
 copied to the legacy log. The function subtracts those facts. It finds them by event ID,
-because the two records can have different times. The projector makes a checkpoint for
-its generation before it copies a charge. A generation without that checkpoint has no
-copied charge, and the function does not read its facts for this part. A database that
-ran the compatibility projector before native execution checks each fact of that
-generation in the budget period. A lifetime read then has the cost of the earlier
-release. Do not delete projection checkpoints.
+because the two records can have different times. Each projector makes checkpoints for a
+generation before it writes. Thus only a generation with the checkpoints of both
+projectors can have a copied fact. The compatibility projector updates its checkpoint
+after each copy. The function reads the facts of these generations until one day after
+the last update. Later native traffic does not increase this part. A database that always
+used native execution reads no facts for it. Do not delete projection checkpoints.
 
 The function needs a key index and a user index on the rollups. Organizations and
 teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
@@ -310,8 +311,8 @@ ready slot. A rollup row has one entry in each index, and a later update of the 
 not change the indexed columns.
 
 In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, a
-lifetime read of three keys decreased from approximately 2,000 ms to less than 130 ms.
-A read of 500 organizations with no usage used less than 60 ms. Each new index used less than
+lifetime read of three keys decreased from approximately 2,000 ms to less than 20 ms.
+A read of 500 organizations with no usage used less than 20 ms. Each new index used less than
 0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. The reporting
 worker does these writes, not the inference path. There is no new usage-fact index and
 no per-request counter write.

@@ -107,6 +107,7 @@ async def _names(db: Prisma, tag: str, monkeypatch, *, native_accounting: bool =
     defaults.update(params)
     result = await keys_endpoints.list_keys(_Request(db, native_accounting=native_accounting), **defaults)
     assert result["pagination"]["total"] == len(result["data"])
+    assert result["native_balances"] is native_accounting
     return [row["key_name"] for row in result["data"]]
 
 

@@ -708,6 +708,9 @@ async def list_keys(
             "offset": offset,
             "has_more": offset + limit < total,
         },
+        # A native balance is for the period that ends at budget_reset_at. An
+        # older counter can stay from a period that ended before this read.
+        "native_balances": native_accounting,
     }
 
 

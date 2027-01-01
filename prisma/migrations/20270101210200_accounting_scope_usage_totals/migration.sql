@@ -11,23 +11,26 @@
 --    current period this part is almost empty.
 -- 4. A current legacy balance already contains the charges that the
 --    compatibility projector copied. Subtract those facts by their event ID.
---    The projector cannot write without a checkpoint for its generation. Thus
---    a database that always used native accounting does no work here.
+--    Only a generation that both projectors processed can have such facts. The
+--    copies stopped at the last checkpoint update of the compatibility
+--    projector. Thus later native traffic does not increase this part.
 --
--- Each row comparison starts with the scope column. Only the index of that
--- scope can serve it, so a scope never reads the rows of another tenant.
--- Statistics alone can make the planner select the global time index.
+-- ORDER BY with enable_sort=off makes the planner read the index that starts
+-- with the scope column. Statistics alone can make it select the global time
+-- index, and then one busy tenant makes the read of all other scopes slow.
+-- "= ANY(ARRAY[...])" keeps the order column. With "=", each index has that order.
 CREATE FUNCTION deltallm_accounting_scope_usage(
     p_scope_type TEXT,p_scope_ids TEXT[],p_period_starts TIMESTAMPTZ[],
     p_period_ends TIMESTAMPTZ[],p_legacy_current BOOLEAN[]
 ) RETURNS TABLE(scope_id TEXT,spend NUMERIC)
 LANGUAGE plpgsql STABLE
-SET jit=off SET enable_seqscan=off SET timezone='UTC' AS $$
+SET jit=off SET enable_seqscan=off SET enable_sort=off SET timezone='UTC' AS $$
 DECLARE
     scope_column TEXT := CASE p_scope_type
         WHEN 'api_key' THEN 'api_key' WHEN 'user' THEN 'user_id'
         WHEN 'team' THEN 'team_id' WHEN 'organization' THEN 'organization_id' END;
     copied_generations BIGINT[];
+    copied_until TIMESTAMPTZ;
 BEGIN
     IF scope_column IS NULL OR COALESCE(cardinality(p_scope_ids),0) NOT BETWEEN 1 AND 500
        OR cardinality(p_period_starts) IS DISTINCT FROM cardinality(p_scope_ids)
@@ -39,9 +42,16 @@ BEGIN
        ) THEN
         RAISE EXCEPTION 'accounting_scope_usage_page' USING ERRCODE='P0001';
     END IF;
-    SELECT COALESCE(array_agg(DISTINCT c.generation),'{}') INTO copied_generations
+    -- One day is more than a worker lease and the clock difference of two hosts.
+    SELECT array_agg(DISTINCT c.generation),max(c.updated_at)+interval '1 day'
+    INTO copied_generations,copied_until
     FROM deltallm_accounting_projection_checkpoints c
-    WHERE c.projection_name='legacy-spend-audit-v1' AND c.protocol_name='primary';
+    WHERE c.projection_name='legacy-spend-audit-v1' AND c.protocol_name='primary'
+      AND EXISTS (
+          SELECT 1 FROM deltallm_accounting_projection_checkpoints native
+          WHERE native.projection_name='accounting-read-model-v2'
+            AND native.protocol_name=c.protocol_name AND native.generation=c.generation
+      );
     RETURN QUERY EXECUTE format($query$
         SELECT wanted.scope_id,COALESCE(complete.spend,0)+COALESCE(first_day.spend,0)
             -COALESCE(after_end.spend,0)-COALESCE(copied.spend,0)
@@ -55,36 +65,49 @@ BEGIN
             FROM unnest($1,$2,$3,$4) item(scope_id,starts_at,ends_at,legacy_current)
         ) wanted
         CROSS JOIN LATERAL (
-            SELECT sum(r.spend_exact) AS spend FROM deltallm_accounting_usage_rollups_v2 r
-            WHERE (r.%1$I,r.bucket_kind,r.bucket_start)
-                    >=(wanted.scope_id,wanted.bucket_kind,wanted.first_bucket)
-              AND (r.%1$I,r.bucket_kind,r.bucket_start)
-                    <(wanted.scope_id,wanted.bucket_kind,wanted.bucket_limit)
+            SELECT sum(r.spend_exact) AS spend FROM (
+                SELECT r.spend_exact FROM deltallm_accounting_usage_rollups_v2 r
+                WHERE r.%1$I=ANY(ARRAY[wanted.scope_id]) AND r.bucket_kind=wanted.bucket_kind
+                  AND r.bucket_start>=wanted.first_bucket
+                  AND r.bucket_start<wanted.bucket_limit
+                ORDER BY r.%1$I
+            ) r
         ) complete
         CROSS JOIN LATERAL (
-            SELECT sum(f.spend_exact) AS spend FROM deltallm_accounting_usage_facts_v2 f
-            WHERE (f.%1$I,f.start_time)>=(wanted.scope_id,wanted.starts_at)
-              AND (f.%1$I,f.start_time)<(wanted.scope_id,wanted.first_bucket)
+            SELECT sum(f.spend_exact) AS spend FROM (
+                SELECT f.spend_exact FROM deltallm_accounting_usage_facts_v2 f
+                WHERE wanted.starts_at<wanted.first_bucket
+                  AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                  AND f.start_time>=wanted.starts_at AND f.start_time<wanted.first_bucket
+                ORDER BY f.%1$I
+            ) f
         ) first_day
         CROSS JOIN LATERAL (
-            SELECT sum(f.spend_exact) AS spend FROM deltallm_accounting_usage_facts_v2 f
-            WHERE (f.%1$I,f.start_time)>=(wanted.scope_id,wanted.ends_at)
-              AND (f.%1$I,f.start_time)<(wanted.scope_id,wanted.bucket_limit)
+            SELECT sum(f.spend_exact) AS spend FROM (
+                SELECT f.spend_exact FROM deltallm_accounting_usage_facts_v2 f
+                WHERE wanted.ends_at<wanted.bucket_limit
+                  AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                  AND f.start_time>=wanted.ends_at AND f.start_time<wanted.bucket_limit
+                ORDER BY f.%1$I
+            ) f
         ) after_end
         CROSS JOIN LATERAL (
-            SELECT sum(f.spend_exact) AS spend FROM deltallm_accounting_usage_facts_v2 f
+            SELECT sum(f.spend_exact) AS spend FROM (
+                SELECT f.spend_exact,f.event_id FROM deltallm_accounting_usage_facts_v2 f
+                WHERE wanted.legacy_current AND $6 IS NOT NULL
+                  AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                  AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+                  AND f.start_time<LEAST(wanted.ends_at,$6)
+                  AND f.protocol_generation=ANY($5)
+                ORDER BY f.%1$I
+            ) f
             CROSS JOIN LATERAL (
                 SELECT 1 FROM deltallm_spendlog_events legacy
                 WHERE legacy.id=f.event_id OFFSET 0
             ) legacy
-            WHERE wanted.legacy_current AND cardinality($5)>0
-              AND f.protocol_generation=ANY($5)
-              AND (f.%1$I,f.start_time)
-                    >=(wanted.scope_id,COALESCE(wanted.starts_at,'-infinity'))
-              AND (f.%1$I,f.start_time)
-                    <(wanted.scope_id,COALESCE(wanted.ends_at,'infinity'))
         ) copied
     $query$,scope_column)
-    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations;
+    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations,
+        copied_until;
 END;
 $$;

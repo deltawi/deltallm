@@ -13,6 +13,7 @@ import { keys, teams, type ApiKey, type TeamRecord } from '../../lib/api';
 import type { KeyRemovalResult } from '../../lib/api/keyRevocations';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
 import { SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
+import { useBalanceRefresh } from '../../lib/balanceRefresh';
 import { CODING_AGENTS, codingAgentInfo, currentPeriodSpend, periodSpendTotal, type CodingAgentId } from '../../lib/codingAgentSetup';
 import { navSectionLabel } from '../../lib/navigation';
 
@@ -50,11 +51,13 @@ function AgentName({ agent }: { agent?: string | null }) {
   );
 }
 
-function TodayBar({ row, now }: { row: ApiKey; now: number }) {
-  const spend = currentPeriodSpend(row, now);
-  if (spend == null) return <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable{row.max_budget ? <span className="text-gray-400"> / ${row.max_budget}</span> : null}</span>;
-  if (!row.max_budget) return <span className="text-gray-700">{money(spend)} <span className="text-gray-400">/ no limit</span></span>;
-  const pct = Math.min(100, (spend / row.max_budget) * 100);
+function TodayBar({ row, now, nativeBalances }: { row: ApiKey; now: number; nativeBalances: boolean }) {
+  const spend = currentPeriodSpend(row, now, nativeBalances);
+  const limit = <span className="text-gray-400">/ {row.max_budget == null ? 'no limit' : `$${row.max_budget}`}</span>;
+  if (spend == null) return <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable {limit}</span>;
+  if (row.max_budget == null) return <span className="text-gray-700">{money(spend)} {limit}</span>;
+  // A budget of zero permits no spend, so it is always used up.
+  const pct = row.max_budget > 0 ? Math.min(100, (spend / row.max_budget) * 100) : 100;
   const color = pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-brand-primary';
   return (
     <span className="flex items-center gap-2">
@@ -62,7 +65,7 @@ function TodayBar({ row, now }: { row: ApiKey; now: number }) {
         <span className={`block h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
       </span>
       <span className="text-gray-900">{money(spend)}</span>
-      <span className="text-gray-400">/ ${row.max_budget}</span>
+      {limit}
     </span>
   );
 }
@@ -107,7 +110,10 @@ export default function CodingAgentsAdmin() {
   const teamList = useApi((signal) => teams.list({ limit: 500 }, signal), []);
   const teamOptions = useMemo(() => teamList.data?.data ?? [], [teamList.data]);
 
+  const nativeBalances = list.data?.native_balances ?? false;
+
   useEffect(() => setNow(Date.now()), [list.data]);
+  useBalanceRefresh(list.data, list.refetch);
 
   const rows = useMemo(
     () => (list.data?.data ?? []).filter((row) => !agentFilter || codingAgentInfo(row.coding_agent?.agent).id === agentFilter),
@@ -116,11 +122,11 @@ export default function CodingAgentsAdmin() {
   const totals = useMemo(() => {
     const active = rows.filter((row) => !row.expires || Date.parse(row.expires) > now);
     return {
-      ...periodSpendTotal(active, now),
+      ...periodSpendTotal(active, now, nativeBalances),
       budget: active.reduce((sum, row) => sum + (row.max_budget || 0), 0),
       expiring: active.filter((row) => row.expires && Date.parse(row.expires) - now < WEEK_MS).length,
     };
-  }, [rows, now]);
+  }, [rows, now, nativeBalances]);
   const total = list.data?.pagination.total ?? null;
   const filtered = Boolean(search || agentFilter || teamFilter);
 
@@ -157,9 +163,9 @@ export default function CodingAgentsAdmin() {
           <MenuItem key={team.team_id} onClick={() => { setTeamFilter(team); close(); }}>{team.team_alias || team.team_id}</MenuItem>
         )) : <MenuNote>No teams.</MenuNote>}
       </ChipMenu>
-      {rows.length > 0 ? (
+      {rows.length > 0 && !list.error ? (
         <span className="ml-auto text-xs text-gray-500">
-          Today {totals.spend == null
+          {list.data?.pagination.has_more ? `First ${list.data.data.length} keys today` : 'Today'} {totals.spend == null
             ? <b className="font-semibold text-amber-700" title={SPEND_UNAVAILABLE_HELP}>unavailable</b>
             : <>{totals.unknown > 0 ? 'at least ' : ''}<b className="font-semibold text-gray-900">{money(totals.spend)}</b></>} of {money(totals.budget)}
           {totals.unknown > 0 ? <> · <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>{totals.unknown} without a spend value</span></> : null}
@@ -187,7 +193,10 @@ export default function CodingAgentsAdmin() {
             {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}
           </div>
         ) : list.error ? (
-          <p role="alert" className="px-4 py-6 text-sm text-red-700">{list.error instanceof Error ? list.error.message : 'Could not load coding agents.'}</p>
+          <div role="alert" className="flex items-center justify-between gap-3 px-4 py-6 text-sm text-red-700">
+            <span>{list.error instanceof Error ? list.error.message : 'Could not load coding agents.'}</span>
+            <Button variant="secondary" size="sm" onClick={list.refetch}>Retry</Button>
+          </div>
         ) : rows.length === 0 ? (
           filtered
             ? <p className="px-4 py-10 text-center text-sm text-gray-500">No coding agent matches these filters.</p>
@@ -217,7 +226,7 @@ export default function CodingAgentsAdmin() {
                         <td className={`${CELL} font-medium text-gray-900`} title={row.key_name || undefined}>{developerLabel(row)}</td>
                         <td className={`${CELL} text-gray-700`}><AgentName agent={row.coding_agent?.agent} /></td>
                         <td className={`${CELL} text-gray-700`}>{row.team_alias || row.team_id}</td>
-                        <td className={CELL}><TodayBar row={row} now={now} /></td>
+                        <td className={CELL}><TodayBar row={row} now={now} nativeBalances={nativeBalances} /></td>
                         <td className={`${CELL} hidden font-mono text-xs text-gray-600 xl:table-cell`} title={row.coding_agent?.main_model || undefined}>{row.coding_agent?.main_model || <span className="font-sans text-gray-400">Agent default</span>}</td>
                         <td className={`${CELL} ${expiry.tone}`}>{expiry.label}</td>
                         <td className={`${CELL} ${used.title ? 'text-gray-700' : 'text-gray-400'}`} title={used.title || undefined}>{used.label}</td>
@@ -242,7 +251,7 @@ export default function CodingAgentsAdmin() {
                       <span className="truncate font-medium text-gray-900">{developerLabel(row)}</span>
                       <span className="shrink-0 text-xs text-gray-600"><AgentName agent={row.coding_agent?.agent} /></span>
                     </div>
-                    <TodayBar row={row} now={now} />
+                    <TodayBar row={row} now={now} nativeBalances={nativeBalances} />
                     <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
                       <span>{row.team_alias || row.team_id} · Expires <span className={expiry.tone}>{expiry.label}</span></span>
                       <span className="inline-flex gap-1">

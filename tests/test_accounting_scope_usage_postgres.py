@@ -13,6 +13,7 @@ from src.api.admin.auth_scope import AuthScope
 from src.api.admin.endpoints import keys as keys_endpoints
 from src.billing.accounting.accounting_protocol import AccountingScope
 from src.billing.accounting.reporting.accounting_projection import AccountingProjectionWorker
+from src.billing.accounting.reporting.accounting_read_model_claims import READ_MODEL_PROJECTION
 from src.db.accounting.accounting_budget_reads import AccountingBudgetReadRepository
 from tests.test_accounting_budget_period_postgres import cleanup, expire_policy
 from tests.test_accounting_budget_policy_history_postgres import owners
@@ -49,11 +50,22 @@ async def _usage(db, scope, ids, periods, current):
     return {row["scope_id"]: Decimal(row["spend"]) for row in rows}
 
 
-async def _seed_usage(db, tag, *, copied=True):
+async def _checkpoint(db, projection, generation=_GENERATION, updated_at=None):
+    await db.execute_raw(
+        "INSERT INTO deltallm_accounting_projection_checkpoints("
+        "projection_name,protocol_name,generation,accounting_partition,updated_at) "
+        "VALUES ($1,'primary',$2,0,COALESCE($3::text::timestamptz,NOW()))",
+        projection,
+        generation,
+        updated_at,
+    )
+
+
+async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
     """Add facts for 70 days, their rollups, and legacy rows for some of them.
 
-    ``copied`` adds the checkpoint that the compatibility projector needs before
-    it can copy a charge to the legacy log.
+    ``copied`` adds the checkpoints that the two projectors need before one charge
+    can be in the legacy log and in the facts.
     """
 
     await db.execute_raw(
@@ -64,9 +76,11 @@ async def _seed_usage(db, tag, *, copied=True):
         "FROM deltallm_accounting_usage_facts_v2)+i,$2::bigint,sha256(i::text::bytea),$1||i,$1||i,"
         "'completion','key:'||$1,'user:'||$1,'team:'||$1,'org:'||$1,'model-'||(i%3),i*0.000001,"
         "i*0.000001,at,at,at FROM (SELECT i,TIMESTAMPTZ '2026-03-11 17:20:00+00'"
-        "-i*interval '3 hours 7 minutes' AS at FROM generate_series(1,540) i) source",
+        "-i*$4::integer*interval '1 minute' AS at FROM generate_series(1,$3::integer) i) source",
         tag,
         _GENERATION,
+        facts,
+        minutes,
     )
     await db.execute_raw(
         "INSERT INTO deltallm_accounting_usage_rollups_v2(bucket_kind,bucket_start,organization_id,"
@@ -92,18 +106,14 @@ async def _seed_usage(db, tag, *, copied=True):
         tag,
     )
     if copied:
-        await db.execute_raw(
-            "INSERT INTO deltallm_accounting_projection_checkpoints("
-            "projection_name,protocol_name,generation,accounting_partition) "
-            "VALUES ($1,'primary',$2,0)",
-            AccountingProjectionWorker.PROJECTION_NAME,
-            _GENERATION,
-        )
+        await _checkpoint(db, AccountingProjectionWorker.PROJECTION_NAME)
+        await _checkpoint(db, READ_MODEL_PROJECTION)
 
 
 async def _remove_usage(db, tag):
     await db.execute_raw(
-        "DELETE FROM deltallm_accounting_projection_checkpoints WHERE generation=$1", _GENERATION
+        "DELETE FROM deltallm_accounting_projection_checkpoints WHERE generation IN ($1,$1-1)",
+        _GENERATION,
     )
     for table in (
         "deltallm_accounting_usage_facts_v2",
@@ -199,14 +209,36 @@ async def test_busy_tenant_does_not_increase_the_read_of_other_scopes(accounting
         await _remove_usage(db, tag)
 
 
-async def test_native_database_does_not_read_the_legacy_history(accounting_db):
+_COMPATIBILITY = AccountingProjectionWorker.PROJECTION_NAME
+
+
+@pytest.mark.parametrize(
+    "checkpoints",
+    [
+        pytest.param([], id="native-only"),
+        # The facts are from a later generation than the copies.
+        pytest.param([(_COMPATIBILITY, _GENERATION - 1, None)], id="old-generation"),
+        # The facts are from the same generation, but the copies stopped before.
+        pytest.param(
+            [
+                (_COMPATIBILITY, _GENERATION, "2025-12-20T00:00:00+00:00"),
+                (READ_MODEL_PROJECTION, _GENERATION, None),
+            ],
+            id="copies-stopped",
+        ),
+    ],
+)
+async def test_native_usage_does_not_increase_the_read_for_copied_charges(
+    accounting_db, checkpoints
+):
     clients, _ = accounting_db
     db = clients[0]
     tag = uuid4().hex
     try:
-        # Without a projector checkpoint, no charge can be in both records.
         await _seed_usage(db, tag, copied=False)
-        await db.execute_raw("DELETE FROM deltallm_spendlog_events WHERE id LIKE $1||':%'", tag)
+        await db.execute_raw("DELETE FROM deltallm_spendlog_events WHERE api_key='key:'||$1", tag)
+        for checkpoint in checkpoints:
+            await _checkpoint(db, *checkpoint)
         totals, read = await _rows_read(
             db, lambda tx: _usage(tx, "api_key", [f"key:{tag}"], [(None, None)], [True])
         )
@@ -218,6 +250,44 @@ async def test_native_database_does_not_read_the_legacy_history(accounting_db):
         )
         # One index entry and one table row for each month rollup, and no facts.
         assert read == 2 * rollups[0]["count"]
+    finally:
+        await _remove_usage(db, tag)
+
+
+async def _fact_index_blocks(db, read):
+    """Count index pages of the facts, also for entries that the scan rejects."""
+
+    counter = (
+        "SELECT sum(pg_stat_get_xact_blocks_fetched(i.indexrelid))::bigint AS blocks "
+        "FROM pg_index i WHERE i.indrelid='deltallm_accounting_usage_facts_v2'::regclass"
+    )
+    async with db.tx() as tx:
+        before = (await tx.query_raw(counter))[0]
+        await read(tx)
+        after = (await tx.query_raw(counter))[0]
+    return int(after["blocks"]) - int(before["blocks"])
+
+
+@pytest.mark.parametrize("scope", list(_COLUMNS))
+async def test_read_uses_only_the_facts_of_the_partial_days(accounting_db, scope):
+    clients, _ = accounting_db
+    db = clients[0]
+    tag = uuid4().hex
+    identity = f"{scope.replace('api_key', 'key').replace('organization', 'org')}:{tag}"
+    try:
+        # The facts of this scope use more than 100 pages of each scope index.
+        await _seed_usage(db, tag, facts=20_000, minutes=5, copied=False)
+        await db.execute_raw("ANALYZE deltallm_accounting_usage_facts_v2")
+        for limits in (
+            (None, None),
+            ("2026-01-05T00:00:00+00:00", "2026-03-05T00:00:00+00:00"),  # no partial day
+            ("2026-01-05T23:00:00+00:00", "2026-03-05T23:00:00+00:00"),  # one hour at each end
+        ):
+            blocks = await _fact_index_blocks(
+                db, lambda tx: _usage(tx, scope, [identity], [limits], [True])
+            )
+            # The planner can read the first page of each index.
+            assert blocks <= 25, (limits, blocks)
     finally:
         await _remove_usage(db, tag)
 

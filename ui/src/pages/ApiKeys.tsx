@@ -101,11 +101,16 @@ export default function ApiKeys() {
   const [listSort, setListSort] = useState<KeyListSort>(DEFAULT_KEY_LIST_SORT);
   const pageSize = 10;
   const myKeysMode = viewTab === 'my';
-  const listQuery = useMemo(() => keyListQuery(filters, listSort), [filters, listSort]);
-  const { data: result, loading, error: listError, refetch } = useApi(
-    (signal) => keys.list({ search, my_keys: myKeysMode || undefined, ...listQuery, limit: pageSize, offset: pageOffset }, signal),
-    [search, pageOffset, myKeysMode, listQuery],
+  const listQuery = useMemo(
+    () => ({ search, my_keys: myKeysMode || undefined, ...keyListQuery(filters, listSort), limit: pageSize, offset: pageOffset }),
+    [search, myKeysMode, filters, listSort, pageOffset],
   );
+  const { data: loaded, loading, error: listError, refetch } = useApi(
+    async (signal) => ({ query: listQuery, page: await keys.list(listQuery, signal) }),
+    [listQuery],
+  );
+  // useApi keeps the last successful page. After a failure, that page can be for other filters.
+  const result = listError && loaded?.query !== listQuery ? null : loaded?.page;
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
   const items = result?.data || [];
   const pagination = result?.pagination;
@@ -578,7 +583,7 @@ export default function ApiKeys() {
           {pageError ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
           {listError ? (
             <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-              <span>Could not load the API keys. {getErrorMessage(listError, '')}</span>
+              <span>{result ? 'Could not refresh the API keys. The list shows the last values.' : 'Could not load the API keys.'} {getErrorMessage(listError, '')}</span>
               <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
             </div>
           ) : null}

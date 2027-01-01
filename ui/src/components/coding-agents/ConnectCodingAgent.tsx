@@ -13,6 +13,7 @@ import { useApi } from '../../lib/hooks';
 import { useAuth } from '../../lib/auth';
 import { keys, teams, type ApiKey } from '../../lib/api';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
+import { useBalanceRefresh } from '../../lib/balanceRefresh';
 import {
   CODING_AGENTS,
   codingAgentInfo,
@@ -97,6 +98,7 @@ export default function ConnectCodingAgent() {
 
   const myKeys = useApi((signal) => keys.list({ coding_agent: true, my_keys: true, limit: 100 }, signal), []);
   const now = Date.now();
+  useBalanceRefresh(myKeys.data, myKeys.refetch);
 
   const create = async () => {
     const amount = Number(budget);
@@ -257,13 +259,18 @@ export default function ConnectCodingAgent() {
           <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
             {myKeys.loading && !myKeys.data ? (
               <div className="grid gap-2 p-4">{Array.from({ length: 2 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}</div>
+            ) : myKeys.error ? (
+              <div role="alert" className="flex items-center justify-between gap-3 px-4 py-4 text-[13px] text-red-700">
+                <span>{myKeys.error instanceof Error ? myKeys.error.message : 'Could not load your agent keys.'}</span>
+                <Button variant="secondary" size="sm" onClick={myKeys.refetch}>Retry</Button>
+              </div>
             ) : agentKeys.length === 0 ? (
               <p className="px-4 py-6 text-center text-[13px] text-gray-500">You have no agent keys yet.</p>
             ) : (
               <ul className="divide-y divide-gray-100">
                 {agentKeys.map((row) => {
                   const used = keyLastUsedDisplay(row.last_used_at, now);
-                  const spend = currentPeriodSpend(row, now);
+                  const spend = currentPeriodSpend(row, now, myKeys.data?.native_balances);
                   return (
                     <li key={row.token} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5 text-[13px]">
                       <span className="inline-flex min-w-[120px] items-center gap-1.5 font-medium text-gray-900">
@@ -271,7 +278,7 @@ export default function ConnectCodingAgent() {
                         {codingAgentInfo(row.coding_agent?.agent).label}
                       </span>
                       <span className="text-gray-600">{row.team_alias || row.team_id}</span>
-                      <span className="tabular-nums text-gray-700">Today {spend == null ? 'unavailable' : `$${spend.toFixed(2)}`}{row.max_budget ? ` / $${row.max_budget}` : ''}</span>
+                      <span className="tabular-nums text-gray-700">Today {spend == null ? 'unavailable' : `$${spend.toFixed(2)}`}{row.max_budget == null ? '' : ` / $${row.max_budget}`}</span>
                       <span className="text-gray-500">{row.expires ? `Expires ${new Date(row.expires).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : 'No expiry'}</span>
                       <span className="text-gray-500" title={used.title || undefined}>Last used {used.label.toLowerCase()}</span>
                       <span className="ml-auto inline-flex gap-1">
