@@ -158,6 +158,8 @@ model DeltaLLM_AccountingUsageRollupV2 {
   @@index([organization_id, bucket_kind, bucket_start], map: "deltallm_usage_rollups_v2_org_bucket_idx")
   @@index([team_id, bucket_kind, bucket_start], map: "deltallm_usage_rollups_v2_team_bucket_idx")
   @@index([owner_account_id, bucket_kind, bucket_start], map: "deltallm_usage_rollups_v2_owner_bucket_idx")
+  @@index([api_key, bucket_kind, bucket_start], map: "deltallm_usage_rollups_v2_key_bucket_idx")
+  @@index([user_id, bucket_kind, bucket_start], map: "deltallm_usage_rollups_v2_user_bucket_idx")
   @@map("deltallm_accounting_usage_rollups_v2")
 }
 

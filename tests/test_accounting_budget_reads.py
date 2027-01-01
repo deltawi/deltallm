@@ -12,7 +12,10 @@ from fastapi import FastAPI, HTTPException, Request
 from src.api.admin.accounting_budget import apply_accounting_balances
 from src.billing.accounting.accounting_protocol import AccountingScope
 from src.billing.budgets.budget import BudgetStateUnavailable, budget_read_period
-from src.db.accounting.accounting_budget_reads import AccountingBudgetReadRepository
+from src.db.accounting.accounting_budget_reads import (
+    AccountingBudgetReadRepository,
+    BalanceUnavailableReason,
+)
 
 
 def entity(**changes):
@@ -46,7 +49,7 @@ async def test_unlimited_scope_reads_one_batch_of_facts_and_retained_legacy_bala
     values = await AccountingBudgetReadRepository(db).balances(scope, ["scope"])
     assert values["scope"].spend == Decimal("2.7")
     assert db.query_raw.await_count == 2
-    assert db.query_raw.await_args_list[1].args[1:] == (["scope"], [None], [True])
+    assert db.query_raw.await_args_list[1].args[1:] == (scope.value, ["scope"], [""], [True])
 
 
 async def test_projected_charges_are_excluded_only_when_legacy_period_is_current():
@@ -75,10 +78,11 @@ async def test_projected_charges_are_excluded_only_when_legacy_period_is_current
     )
     assert values["current"].spend == Decimal("2.7")
     assert values["expired"].spend == Decimal("0.6")
-    query, identities, starts, current = db.query_raw.await_args_list[1].args
+    query, scope, identities, starts, current = db.query_raw.await_args_list[1].args
     assert identities == ["current", "expired"] and len(starts) == 2
-    assert current == [True, False]
-    assert "NOT wanted.legacy_current OR NOT EXISTS" in query and "legacy.id=f.event_id" in query
+    assert scope == "organization" and current == [True, False]
+    # test_accounting_scope_usage_postgres.py proves the exclusion in the function.
+    assert "deltallm_accounting_scope_usage(" in query
     assert db.query_raw.await_count == 2
 
 
@@ -157,6 +161,89 @@ async def test_admin_contract_keeps_numeric_spend_and_fails_explicitly_when_unav
         await apply_accounting_balances(request, rows, AccountingScope.ORGANIZATION)
     assert error.value.status_code == 503
     assert rows[0]["spend"] == 0.6
+
+
+async def test_one_unknown_balance_keeps_the_other_balances():
+    rows = [
+        entity(scope_id="capped", committed="0.6", max_budget=10),
+        entity(scope_id="stuck", max_budget=10),
+        entity(scope_id="corrupt", legacy_spend="-1"),
+        entity(scope_id="unlimited"),
+    ]
+    db = SimpleNamespace(
+        query_raw=AsyncMock(side_effect=[rows, [{"scope_id": "unlimited", "spend": "0.6"}]])
+    )
+    page = await AccountingBudgetReadRepository(db).read_page(
+        AccountingScope.API_KEY, ["capped", "stuck", "corrupt", "unlimited", "deleted"]
+    )
+    assert {key: value.spend for key, value in page.balances.items()} == {
+        "capped": Decimal("0.6"),
+        "unlimited": Decimal("2.7"),
+    }
+    assert page.unavailable == {
+        "stuck": BalanceUnavailableReason.WINDOW_MISSING,
+        "corrupt": BalanceUnavailableReason.INVALID,
+        "deleted": BalanceUnavailableReason.INVALID,
+    }
+
+
+@pytest.mark.parametrize("result", [TimeoutError(), [], [{"scope_id": "other", "spend": "1"}]])
+async def test_failed_usage_read_never_returns_the_legacy_part_as_a_balance(result):
+    db = SimpleNamespace(
+        query_raw=AsyncMock(
+            side_effect=[
+                [entity(scope_id="capped", committed="0.6", max_budget=10), entity()],
+                result,
+            ]
+        )
+    )
+    page = await AccountingBudgetReadRepository(db).read_page(
+        AccountingScope.API_KEY, ["capped", "scope"]
+    )
+    assert list(page.balances) == ["capped"] and list(page.unavailable) == ["scope"]
+
+
+async def test_list_shows_unknown_balance_as_null_and_logs_only_the_reason(caplog):
+    app = FastAPI()
+    db = SimpleNamespace(
+        query_raw=AsyncMock(
+            return_value=[
+                entity(scope_id="capped", committed="0.6", max_budget=10),
+                entity(scope_id="secret-hash", max_budget=10),
+            ]
+        )
+    )
+    app.state.accounting_budget_reads = AccountingBudgetReadRepository(db)
+    request = Request({"type": "http", "app": app})
+    rows = [
+        {"token": "capped", "spend": 0.0, "budget_reset_at": "old"},
+        {"token": "secret-hash", "spend": 7.0, "budget_reset_at": "old"},
+    ]
+    with pytest.raises(HTTPException):
+        await apply_accounting_balances(request, rows, AccountingScope.API_KEY)
+    assert rows[1]["spend"] == 7.0
+    caplog.clear()
+    await apply_accounting_balances(request, rows, AccountingScope.API_KEY, allow_unavailable=True)
+    assert rows == [
+        {"token": "capped", "spend": 0.6, "budget_reset_at": None},
+        {"token": "secret-hash", "spend": None, "budget_reset_at": None},
+    ]
+    assert "scope=api_key requested=2 budget_window_missing=1" in caplog.text
+    assert "secret-hash" not in caplog.text
+
+
+async def test_list_stays_visible_when_the_balance_read_fails():
+    app = FastAPI()
+    db = SimpleNamespace(query_raw=AsyncMock(side_effect=TimeoutError()))
+    app.state.accounting_budget_reads = AccountingBudgetReadRepository(db)
+    rows = [{"token": "key", "spend": 7.0}]
+    await apply_accounting_balances(
+        Request({"type": "http", "app": app}),
+        rows,
+        AccountingScope.API_KEY,
+        allow_unavailable=True,
+    )
+    assert rows == [{"token": "key", "spend": None}]
 
 
 async def test_legacy_admin_path_adds_no_calls():

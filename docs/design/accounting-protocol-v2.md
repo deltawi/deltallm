@@ -257,16 +257,18 @@ writers if those bounds prevent index creation. Existing grant row cleanup and
 vacuum ownership do not change.
 
 Native admin GET responses read committed balances from current hard-budget
-windows. Unlimited and soft-only scopes read projected native facts plus retained
+windows. Unlimited and soft-only scopes read projected native usage plus retained
 legacy period balances. Hour, day, and month periods use the existing reset policy
 and monthly anchor. An overdue legacy period does not carry its old balance into
 the current period. These are control-pool reads: at most 500 authorized identities
 per page, one or two database calls, and a two-second page deadline. Legacy nested
 team lists use bounded pages under one response deadline. A missing finite-budget
-authority returns `503`, not zero. The JSON spend field remains numeric. Native
-facts can lag until reporting completes, and window balances can lag until grant
-settlement. Mutation receipts do not depend on a reporting refresh; use the GET
-response to obtain the current balance.
+authority is unknown, not zero. The key list returns `null` for the spend and the
+reset time of that key, and keeps the other keys. All other reads return `503`.
+A known JSON spend field remains numeric. Native usage can lag until reporting
+completes, and window balances can lag until grant settlement. Mutation receipts
+do not depend on a reporting refresh; use the GET response to obtain the current
+balance.
 
 The existing budget notification worker owns threshold discovery when accounting
 v2 is enabled. It reads at most 32 active organizations per cycle on the control
@@ -279,9 +281,26 @@ the cursor past that page. The next full pass retries it from durable policy and
 balances. Later pages can proceed. A failed organization-list read keeps the
 cursor because its next page boundary is unknown. Cancellation stops the scan.
 No threshold query, recipient lookup, or notification send runs during admission.
-The existing scope/time indexes serve balance reads; this change adds no usage-fact
-index or per-request counter write. Large reporting reads can time out explicitly;
-they must not use the inference pool as a fallback.
+Large reporting reads can time out explicitly; they must not use the inference pool
+as a fallback.
+
+Migration `20270101210000_accounting_scope_usage_totals` adds the read function
+`deltallm_accounting_scope_usage`. Balance reads do not add up all facts of a scope
+any more. A lifetime total reads the month rollups. A period total reads the day
+rollups and the facts of the first partial UTC day. One projection statement writes
+each fact and its rollups, so the two totals are equal. When the legacy balance is
+current, the function subtracts the facts that the legacy log also contains. That
+part reads only the legacy rows that are not older than the first fact of the scope.
+Native requests add facts, not legacy rows, so this part does not increase with each
+request.
+
+The function needs a key index and a user index on the rollups. Organizations and
+teams have one already. A rollup row has one entry in each index, and a later update
+of the row does not change the indexed columns. In a local test with 600,000 facts
+and 36,480 rollup rows, a lifetime read of three keys decreased from 818 ms to 28 ms.
+Each new index used less than 0.4 MB. A full rewrite of all rollup rows took 0.02 ms
+more for each row. The reporting worker does these writes, not the inference path.
+There is no new usage-fact index and no per-request counter write.
 
 Deploy these additive migrations before the application update. Old application
 versions also receive the database fence and funded-grant scope data. Rollback

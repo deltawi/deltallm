@@ -698,7 +698,8 @@ async def list_keys(
     )
 
     keys = [dict(row) for row in rows]
-    await apply_accounting_balances(request, keys, AccountingScope.API_KEY)
+    # One unknown balance must not hide the other keys.
+    await apply_accounting_balances(request, keys, AccountingScope.API_KEY, allow_unavailable=True)
     return {
         "data": [_key_response_payload(row) for row in keys],
         "pagination": {

@@ -12,6 +12,7 @@ import { useApi } from '../../lib/hooks';
 import { keys, teams, type ApiKey, type TeamRecord } from '../../lib/api';
 import type { KeyRemovalResult } from '../../lib/api/keyRevocations';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
+import { SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
 import { CODING_AGENTS, codingAgentInfo, currentPeriodSpend, type CodingAgentId } from '../../lib/codingAgentSetup';
 import { navSectionLabel } from '../../lib/navigation';
 
@@ -51,6 +52,7 @@ function AgentName({ agent }: { agent?: string | null }) {
 
 function TodayBar({ row, now }: { row: ApiKey; now: number }) {
   const spend = currentPeriodSpend(row, now);
+  if (spend == null) return <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable{row.max_budget ? <span className="text-gray-400"> / ${row.max_budget}</span> : null}</span>;
   if (!row.max_budget) return <span className="text-gray-700">{money(spend)} <span className="text-gray-400">/ no limit</span></span>;
   const pct = Math.min(100, (spend / row.max_budget) * 100);
   const color = pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-brand-primary';
@@ -114,7 +116,8 @@ export default function CodingAgentsAdmin() {
   const totals = useMemo(() => {
     const active = rows.filter((row) => !row.expires || Date.parse(row.expires) > now);
     return {
-      spend: active.reduce((sum, row) => sum + currentPeriodSpend(row, now), 0),
+      spend: active.reduce((sum, row) => sum + (currentPeriodSpend(row, now) ?? 0), 0),
+      unknown: active.filter((row) => currentPeriodSpend(row, now) == null).length,
       budget: active.reduce((sum, row) => sum + (row.max_budget || 0), 0),
       expiring: active.filter((row) => row.expires && Date.parse(row.expires) - now < WEEK_MS).length,
     };
@@ -158,6 +161,7 @@ export default function CodingAgentsAdmin() {
       {rows.length > 0 ? (
         <span className="ml-auto text-xs text-gray-500">
           Today <b className="font-semibold text-gray-900">{money(totals.spend)}</b> of {money(totals.budget)}
+          {totals.unknown > 0 ? <> · <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>{totals.unknown} without a spend value</span></> : null}
           {totals.expiring > 0 ? <> · <span className="text-amber-700">{totals.expiring} {totals.expiring === 1 ? 'key expires' : 'keys expire'} this week</span></> : null}
         </span>
       ) : null}

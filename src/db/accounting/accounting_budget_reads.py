@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
+from enum import StrEnum
 
-from src.billing.budgets.budget import BudgetStateUnavailable, budget_read_period
+from src.billing.budgets.budget import (
+    BudgetReadPeriod,
+    BudgetStateUnavailable,
+    budget_read_period,
+)
 from src.billing.accounting.accounting_protocol import AccountingScope
 from src.db.accounting.accounting_calls import (
     AccountingDatabaseCalls,
@@ -17,15 +22,19 @@ from src.db.accounting.accounting_calls import (
 )
 
 _SOURCES = {
-    AccountingScope.API_KEY: ("deltallm_verificationtoken", "token", "api_key"),
-    AccountingScope.USER: ("deltallm_usertable", "user_id", "user_id"),
-    AccountingScope.TEAM: ("deltallm_teamtable", "team_id", "team_id"),
-    AccountingScope.ORGANIZATION: (
-        "deltallm_organizationtable",
-        "organization_id",
-        "organization_id",
-    ),
+    AccountingScope.API_KEY: ("deltallm_verificationtoken", "token"),
+    AccountingScope.USER: ("deltallm_usertable", "user_id"),
+    AccountingScope.TEAM: ("deltallm_teamtable", "team_id"),
+    AccountingScope.ORGANIZATION: ("deltallm_organizationtable", "organization_id"),
 }
+
+
+class BalanceUnavailableReason(StrEnum):
+    """Fixed log values. They contain no scope identity or database text."""
+
+    DATABASE = "database_unavailable"
+    WINDOW_MISSING = "budget_window_missing"
+    INVALID = "invalid_balance"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,11 +44,19 @@ class AccountingBudgetBalance:
     reset_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class AccountingBudgetPage:
+    """Each requested scope is in exactly one of these mappings."""
+
+    balances: Mapping[str, AccountingBudgetBalance]
+    unavailable: Mapping[str, BalanceUnavailableReason]
+
+
 class AccountingBudgetReadRepository:
     """Read at most 500 authorized entities in two bounded control-pool calls.
 
     Finite budgets use committed window balances. Unlimited and soft-only
-    scopes use projected facts plus the retained legacy period balance.
+    scopes use projected usage plus the retained legacy period balance.
     Projection delay is reporting delay, not permission to spend.
     """
 
@@ -48,102 +65,141 @@ class AccountingBudgetReadRepository:
 
     async def balances(
         self, scope: AccountingScope, scope_ids: Sequence[str]
-    ) -> dict[str, AccountingBudgetBalance]:
+    ) -> Mapping[str, AccountingBudgetBalance]:
+        """Return all balances, or fail if one balance is not available."""
+
+        page = await self.read_page(scope, scope_ids)
+        if page.unavailable:
+            raise BudgetStateUnavailable()
+        return page.balances
+
+    async def read_page(
+        self, scope: AccountingScope, scope_ids: Sequence[str]
+    ) -> AccountingBudgetPage:
+        """Keep each readable balance when another scope has no known balance."""
+
         if not scope_ids:
-            return {}
+            return AccountingBudgetPage({}, {})
         if scope not in _SOURCES or len(scope_ids) > 500 or len(set(scope_ids)) != len(scope_ids):
             raise ValueError("invalid accounting budget read page")
         if any(type(value) is not str or not 1 <= len(value) <= 256 for value in scope_ids):
             raise ValueError("invalid accounting budget scope identity")
-        table, identity, fact_column = _SOURCES[scope]
-        soft_column = "e.soft_budget" if scope is AccountingScope.ORGANIZATION else "NULL"
         expires_at = asyncio.get_running_loop().time() + 2
-        async with asyncio.timeout(2):
-            rows = await self._query(
-                f"""
-                SELECT e.{identity} AS scope_id,
-                    COALESCE(e.spend_exact,e.spend::numeric)::text AS legacy_spend,
-                    e.budget_duration,e.budget_reset_at,e.metadata,
-                    w.committed_exact::text AS committed,w.window_ends_at,
-                    {soft_column} AS soft_budget,e.max_budget
-                FROM {table} e
-                LEFT JOIN LATERAL (
-                    SELECT w.committed_exact,w.window_ends_at
-                    FROM deltallm_accounting_protocols p
-                    JOIN deltallm_accounting_budget_windows w
-                      ON w.protocol_name=p.protocol_name AND w.generation=p.generation
-                    WHERE p.protocol_name='primary' AND p.state='active'
-                      AND w.scope_type=$2 AND w.scope_id=e.{identity}
-                      AND w.window_starts_at<=CURRENT_TIMESTAMP AND w.window_ends_at>CURRENT_TIMESTAMP
-                    ORDER BY w.window_id LIMIT 1
-                ) w ON TRUE
-                WHERE e.{identity}=ANY($1::text[])
-                """,
-                list(scope_ids),
-                scope.value,
-                expires_at=expires_at,
+        try:
+            rows = await self._entities(scope, scope_ids, expires_at=expires_at)
+        except BudgetStateUnavailable:
+            return AccountingBudgetPage(
+                {}, dict.fromkeys(scope_ids, BalanceUnavailableReason.DATABASE)
             )
-            if {row.get("scope_id") for row in rows} != set(scope_ids) or len(rows) != len(
-                scope_ids
-            ):
-                raise BudgetStateUnavailable()
-            result: dict[str, AccountingBudgetBalance] = {}
-            pending: list[str] = []
-            starts: list[str | None] = []
-            legacy_current: list[bool] = []
-            now = datetime.now(UTC)
-            for row in rows:
-                identity_value = str(row["scope_id"])
+        balances: dict[str, AccountingBudgetBalance] = {}
+        unavailable = dict.fromkeys(scope_ids, BalanceUnavailableReason.INVALID)
+        pending: dict[str, BudgetReadPeriod] = {}
+        now = datetime.now(UTC)
+        for scope_id, row in rows.items():
+            try:
                 if row["committed"] is not None:
                     reset = _time(row["window_ends_at"])
-                    # A lifetime window is not a recurring reset date.
-                    reset = reset if row["budget_duration"] is not None else None
-                    result[identity_value] = AccountingBudgetBalance(
-                        identity_value, _money(row["committed"]), reset
+                    balances[scope_id] = AccountingBudgetBalance(
+                        scope_id,
+                        _money(row["committed"]),
+                        # A lifetime window is not a recurring reset date.
+                        reset if row["budget_duration"] is not None else None,
                     )
-                    continue
-                if _finite_limit(row["max_budget"]):
+                elif _finite_limit(row["max_budget"]):
                     # A finite policy without a current authority is unknown,
                     # not an unlimited or zero balance.
-                    raise BudgetStateUnavailable()
-                period = budget_read_period(
-                    row["budget_duration"], _time(row["budget_reset_at"]), row["metadata"], now=now
-                )
-                base = _money(row["legacy_spend"]) if period.legacy_current else Decimal(0)
-                result[identity_value] = AccountingBudgetBalance(
-                    identity_value, base, period.ends_at
-                )
-                pending.append(identity_value)
-                starts.append(period.starts_at.isoformat() if period.starts_at else None)
-                legacy_current.append(period.legacy_current)
-            if pending:
-                totals = await self._query(
-                    f"""
-                    SELECT wanted.scope_id,COALESCE(sum(f.spend_exact),0)::text AS spend
-                    FROM unnest($1::text[],$2::text[],$3::boolean[]) wanted(scope_id,period_start,legacy_current)
-                    LEFT JOIN deltallm_accounting_usage_facts_v2 f
-                      ON f.{fact_column}=wanted.scope_id
-                     AND (wanted.period_start IS NULL OR f.start_time>=wanted.period_start::timestamptz)
-                     AND (NOT wanted.legacy_current OR NOT EXISTS (
-                         SELECT 1 FROM deltallm_spendlog_events legacy WHERE legacy.id=f.event_id
-                     ))
-                    GROUP BY wanted.scope_id
-                    """,
-                    pending,
-                    starts,
-                    legacy_current,
-                    expires_at=expires_at,
-                )
-                if {row.get("scope_id") for row in totals} != set(pending) or len(totals) != len(
-                    pending
-                ):
-                    raise BudgetStateUnavailable()
-                for row in totals:
-                    value = result[str(row["scope_id"])]
-                    result[value.scope_id] = AccountingBudgetBalance(
-                        value.scope_id, value.spend + _money(row["spend"]), value.reset_at
+                    unavailable[scope_id] = BalanceUnavailableReason.WINDOW_MISSING
+                    continue
+                else:
+                    period = budget_read_period(
+                        row["budget_duration"],
+                        _time(row["budget_reset_at"]),
+                        row["metadata"],
+                        now=now,
                     )
-            return result
+                    base = _money(row["legacy_spend"]) if period.legacy_current else Decimal(0)
+                    balances[scope_id] = AccountingBudgetBalance(scope_id, base, period.ends_at)
+                    pending[scope_id] = period
+            except BudgetStateUnavailable:
+                continue
+            del unavailable[scope_id]
+        if pending:
+            failure: BalanceUnavailableReason | None = None
+            totals: dict[str, Decimal] = {}
+            try:
+                totals = await self._totals(scope, pending, expires_at=expires_at)
+            except BudgetStateUnavailable:
+                failure = BalanceUnavailableReason.DATABASE
+            for scope_id in pending:
+                # A base without its projected usage is not a balance.
+                base = balances.pop(scope_id)
+                if scope_id in totals:
+                    balances[scope_id] = replace(base, spend=base.spend + totals[scope_id])
+                else:
+                    unavailable[scope_id] = failure or BalanceUnavailableReason.INVALID
+        return AccountingBudgetPage(balances, unavailable)
+
+    async def _entities(
+        self, scope: AccountingScope, scope_ids: Sequence[str], *, expires_at: float
+    ) -> dict[str, Mapping[str, object]]:
+        table, identity = _SOURCES[scope]
+        soft_column = "e.soft_budget" if scope is AccountingScope.ORGANIZATION else "NULL"
+        rows = await self._query(
+            f"""
+            SELECT e.{identity} AS scope_id,
+                COALESCE(e.spend_exact,e.spend::numeric)::text AS legacy_spend,
+                e.budget_duration,e.budget_reset_at,e.metadata,
+                w.committed_exact::text AS committed,w.window_ends_at,
+                {soft_column} AS soft_budget,e.max_budget
+            FROM {table} e
+            LEFT JOIN LATERAL (
+                SELECT w.committed_exact,w.window_ends_at
+                FROM deltallm_accounting_protocols p
+                JOIN deltallm_accounting_budget_windows w
+                  ON w.protocol_name=p.protocol_name AND w.generation=p.generation
+                WHERE p.protocol_name='primary' AND p.state='active'
+                  AND w.scope_type=$2 AND w.scope_id=e.{identity}
+                  AND w.window_starts_at<=CURRENT_TIMESTAMP AND w.window_ends_at>CURRENT_TIMESTAMP
+                ORDER BY w.window_id LIMIT 1
+            ) w ON TRUE
+            WHERE e.{identity}=ANY($1::text[])
+            """,
+            list(scope_ids),
+            scope.value,
+            expires_at=expires_at,
+        )
+        return _by_scope(rows, scope_ids)
+
+    async def _totals(
+        self,
+        scope: AccountingScope,
+        pending: Mapping[str, BudgetReadPeriod],
+        *,
+        expires_at: float,
+    ) -> dict[str, Decimal]:
+        rows = await self._query(
+            # The function reads rollups, so the cost does not increase with each request.
+            "SELECT scope_id,spend::text AS spend FROM deltallm_accounting_scope_usage("
+            "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],$4::boolean[])",
+            scope.value,
+            list(pending),
+            # Prisma types a list of only nulls as integers, and keeps that type
+            # for the prepared statement. A later page with a date then fails on
+            # the same connection. Thus an open start is an empty string.
+            [
+                period.starts_at.isoformat() if period.starts_at else ""
+                for period in pending.values()
+            ],
+            [period.legacy_current for period in pending.values()],
+            expires_at=expires_at,
+        )
+        totals: dict[str, Decimal] = {}
+        for scope_id, row in _by_scope(rows, pending).items():
+            try:
+                totals[scope_id] = _money(row["spend"])
+            except BudgetStateUnavailable:
+                continue
+        return totals
 
     async def _query(
         self, query: str, *parameters: object, expires_at: float
@@ -152,6 +208,17 @@ class AccountingBudgetReadRepository:
             return await self._calls.call("budget_read", query, *parameters, expires_at=expires_at)
         except AccountingProtocolUnavailable:
             raise BudgetStateUnavailable() from None
+
+
+def _by_scope(
+    rows: Sequence[Mapping[str, object]], expected: Collection[str]
+) -> dict[str, Mapping[str, object]]:
+    """Reject a result with a duplicate or unrequested scope. A scope can be missing."""
+
+    result = {str(row.get("scope_id")): row for row in rows}
+    if len(result) != len(rows) or not result.keys() <= set(expected):
+        raise BudgetStateUnavailable()
+    return result
 
 
 def _money(value: object) -> Decimal:

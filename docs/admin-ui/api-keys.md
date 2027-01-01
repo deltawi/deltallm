@@ -97,6 +97,12 @@ Filters combine. **Clear filters** resets them. Search and filters work in the *
 
 Use **Sort by** to order the list by Created, Name, Last used, Expires, or Budget used, and the arrow button next to it to reverse the order. You can also select the **Name**, **Last used**, and **Budget** column headers. Keys without a value (never used, no expiry, no budget) are always listed last. **Budget used** is the key spend divided by its max budget for the current budget period.
 
+## Unavailable spend
+
+The **Budget** column shows **Unavailable** when the gateway cannot read the spend of a key. The spend is then unknown. It is not zero. The other keys and all key actions stay available. If the value does not come back after some minutes, an operator can find the reason in the API log. See [Unavailable balances](../deployment/accounting-v2.md#unavailable-balances).
+
+If the full list does not load, the page shows the error and a **Retry** button. An empty list without an error means that no key matches the view.
+
 ## Last used
 
 The **Last used** column shows when a key last authenticated a request.

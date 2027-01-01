@@ -368,7 +368,8 @@ export interface ApiKey {
   owner_account_email?: string | null;
   owner_service_account_id?: string | null;
   owner_service_account_name?: string | null;
-  spend: number;
+  /** Null when the gateway cannot read the balance. It is not zero. */
+  spend: number | null;
   max_budget: number | null;
   rpm_limit: number | null;
   tpm_limit: number | null;

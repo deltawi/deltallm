@@ -175,8 +175,9 @@ export function agentSetup(input: SetupInput): AgentSetup {
   }
 }
 
-/** Spend in the current budget period. A period that ended resets on the next request. */
-export function currentPeriodSpend(key: Pick<ApiKey, 'spend' | 'budget_duration' | 'budget_reset_at'>, now = Date.now()): number {
+/** Spend in the current budget period, or null when it is unknown. A period that ended resets on the next request. */
+export function currentPeriodSpend(key: Pick<ApiKey, 'spend' | 'budget_duration' | 'budget_reset_at'>, now = Date.now()): number | null {
+  if (key.spend == null) return null;
   const spend = Number(key.spend) || 0;
   if (!key.budget_duration || !key.budget_reset_at) return spend;
   const resetAt = Date.parse(key.budget_reset_at);

@@ -81,6 +81,7 @@ test('spend of an ended period shows as zero until the gateway resets it', () =>
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-18T00:00:00+00:00' }, now), 4.5);
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-17T00:00:00+00:00' }, now), 0);
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: null, budget_reset_at: null }, now), 4.5);
+  assert.equal(currentPeriodSpend({ spend: null, budget_duration: '1d', budget_reset_at: null }, now), null);
 });
 
 test('expiry choices respect the team policy', () => {

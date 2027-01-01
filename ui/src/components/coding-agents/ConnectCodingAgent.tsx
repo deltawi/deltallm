@@ -271,7 +271,7 @@ export default function ConnectCodingAgent() {
                         {codingAgentInfo(row.coding_agent?.agent).label}
                       </span>
                       <span className="text-gray-600">{row.team_alias || row.team_id}</span>
-                      <span className="tabular-nums text-gray-700">Today ${spend.toFixed(2)}{row.max_budget ? ` / $${row.max_budget}` : ''}</span>
+                      <span className="tabular-nums text-gray-700">Today {spend == null ? 'unavailable' : `$${spend.toFixed(2)}`}{row.max_budget ? ` / $${row.max_budget}` : ''}</span>
                       <span className="text-gray-500">{row.expires ? `Expires ${new Date(row.expires).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : 'No expiry'}</span>
                       <span className="text-gray-500" title={used.title || undefined}>Last used {used.label.toLowerCase()}</span>
                       <span className="ml-auto inline-flex gap-1">

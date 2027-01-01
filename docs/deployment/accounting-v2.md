@@ -117,10 +117,33 @@ Apply migration `20261007160000_accounting_budget_policy_history` before rollout
 
 In native mode, organization, team, key, and user admin GET responses use native
 balances. Current finite budgets use committed window balances. Unlimited scopes
-use projected facts and retained legacy history for the current budget period.
+use projected usage and retained legacy history for the current budget period.
 These values can lag until settlement or projection completes. A missing finite
-authority is an explicit `503`, not a zero-spend result. Mutation receipts remain
+authority is unknown, not a zero-spend result. The key list returns that key with
+a `null` spend. The other admin GET responses return `503`. Mutation receipts remain
 independent from reporting; read the entity again for its current balance.
+
+### Unavailable balances
+
+The API writes one warning for each admin read that has an unknown balance:
+
+```text
+Budget balances unavailable: scope=api_key requested=10 budget_window_missing=1
+```
+
+The line gives the number of affected scopes for each reason. It contains no identity.
+
+| Reason | Meaning | Action |
+| --- | --- | --- |
+| `budget_window_missing` | A scope with a `max_budget` has no current budget window. A window with reserved money does not renew until its reservations settle. | Requests for that scope can also be refused. Find and resolve the operations that did not settle. Do not force counters to zero. |
+| `database_unavailable` | The read failed, was refused, or passed its two-second limit. | Find the last `Accounting database call failed: operation=budget_read` line of the same pod. Its `reason` and `sqlstate` give the cause. Equal failures write this line only once in an interval. |
+| `invalid_balance` | The scope does not exist now, or its stored budget policy or amount is not valid. | Read the scope again. If the reason stays, save its budget again. |
+
+Migration `20270101210000_accounting_scope_usage_totals` makes the totals of busy
+unlimited scopes fast. Apply it before the application rollout. It adds two indexes
+to the usage rollups and one read function. The index build blocks rollup writes,
+not inference, and the reporting worker tries its page again. An older application
+version continues to operate with this migration.
 
 When `budget_notifications_enabled` is true, the existing notification worker
 checks accounting thresholds in pages of 32 organizations. Enable the existing

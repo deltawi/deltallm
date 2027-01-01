@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { ApiKey } from '../../lib/api';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
+import { SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
 
 type Pagination = {
   total: number;
@@ -335,7 +336,9 @@ export default function ApiKeysMobileList({
                     <div className="flex justify-between text-xs mb-1.5">
                       <span className="text-gray-500 font-medium">Spend</span>
                       <span className={`font-semibold ${overBudget ? 'text-red-600' : 'text-gray-700'}`}>
-                        ${(key.spend || 0).toFixed(2)}{' '}
+                        {key.spend == null
+                          ? <span className="font-normal text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable</span>
+                          : `$${key.spend.toFixed(2)}`}{' '}
                         {key.max_budget != null ? (
                           <span className="text-gray-400 font-normal">/ ${Number(key.max_budget).toFixed(2)}</span>
                         ) : (
@@ -343,7 +346,7 @@ export default function ApiKeysMobileList({
                         )}
                       </span>
                     </div>
-                    {key.max_budget != null && (
+                    {key.max_budget != null && key.spend != null && (
                       <div className="h-1.5 w-full bg-gray-100 rounded-full overflow-hidden">
                         <div
                           className={`h-full rounded-full ${overBudget ? 'bg-red-500' : 'bg-blue-500'}`}

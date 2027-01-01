@@ -27,6 +27,7 @@ import ApiKeySecretDialog from '../components/api-keys/ApiKeySecretDialog';
 import type { KeyTeamOption as TeamOption } from '../components/api-keys/ApiKeyDetailsFields';
 import { emptyKeyForm, keyMutationPayload, validateKeyForm, type KeyFormState } from '../lib/apiKeyForm';
 import { keyLastUsedDisplay } from '../lib/apiKeyLastUsed';
+import { SPEND_UNAVAILABLE_HELP } from '../lib/apiKeySpend';
 import {
   DEFAULT_KEY_LIST_SORT,
   EMPTY_KEY_LIST_FILTERS,
@@ -64,8 +65,9 @@ function maskKey(token: string) {
   return token.substring(0, 8) + '...' + token.substring(token.length - 4);
 }
 
-function BudgetBar({ spend, max_budget }: { spend: number; max_budget: number | null }) {
+function BudgetBar({ spend, max_budget }: { spend: number | null; max_budget: number | null }) {
   if (!max_budget) return <span className="text-gray-400 text-xs">No limit</span>;
+  if (spend == null) return <span className="text-xs text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable <span className="text-gray-400">/ ${max_budget}</span></span>;
   const pct = Math.min(100, (spend / max_budget) * 100);
   return (
     <div className="w-24">
@@ -100,7 +102,7 @@ export default function ApiKeys() {
   const pageSize = 10;
   const myKeysMode = viewTab === 'my';
   const listQuery = useMemo(() => keyListQuery(filters, listSort), [filters, listSort]);
-  const { data: result, loading, refetch } = useApi(
+  const { data: result, loading, error: listError, refetch } = useApi(
     (signal) => keys.list({ search, my_keys: myKeysMode || undefined, ...listQuery, limit: pageSize, offset: pageOffset }, signal),
     [search, pageOffset, myKeysMode, listQuery],
   );
@@ -470,7 +472,7 @@ export default function ApiKeys() {
     { key: 'owner', header: 'Owner', render: (row: ApiKey) => <span className="text-sm">{ownerLabel(row)}</span> },
     { key: 'status', header: 'Status', render: (row: ApiKey) => <KeyStatus row={row} /> },
     { key: 'last_used_at', header: 'Last used', sortKey: 'last_used', defaultDirection: 'desc' as const, render: (row: ApiKey) => <LastUsed value={row.last_used_at} /> },
-    { key: 'budget', header: 'Budget', sortKey: 'budget_used', defaultDirection: 'desc' as const, render: (row: ApiKey) => <BudgetBar spend={row.spend || 0} max_budget={row.max_budget} /> },
+    { key: 'budget', header: 'Budget', sortKey: 'budget_used', defaultDirection: 'desc' as const, render: (row: ApiKey) => <BudgetBar spend={row.spend} max_budget={row.max_budget} /> },
     { key: 'rpm_limit', header: 'RPM', render: (row: ApiKey) => row.rpm_limit != null ? <span className="text-xs font-medium">{Number(row.rpm_limit).toLocaleString()}</span> : <span className="text-gray-400 text-xs">No limit</span> },
     { key: 'output_tpm_limit', header: 'Output TPM', render: (row: ApiKey) => row.output_tpm_limit == null ? 'No limit' : row.output_tpm_limit.toLocaleString() },
     { key: 'tpm_limit', header: 'TPM', render: (row: ApiKey) => row.tpm_limit != null ? <span className="text-xs font-medium">{Number(row.tpm_limit).toLocaleString()}</span> : <span className="text-gray-400 text-xs">No limit</span> },
@@ -539,7 +541,9 @@ export default function ApiKeys() {
     ? assetAccessLoadErrorMessage((editItem ? editAssetAccessError : null) || activeAssetAccessError)
     : null;
 
-  const emptyMessage = filtering
+  const emptyMessage = listError
+    ? 'The API keys did not load'
+    : filtering
     ? 'No keys match these filters'
     : myKeysMode ? 'You have no personal keys yet' : 'No API keys created yet';
   const createTeamOptions = isSelfServiceCreate ? selfServiceTeams : teamsList;
@@ -568,8 +572,16 @@ export default function ApiKeys() {
           <Plus className="h-4 w-4" /> {myKeysMode && !isAdmin ? 'Create Personal Key' : 'Create Key'}
         </Button>
       ) : null}
-      notice={pageError ? (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div>
+      notice={pageError || listError ? (
+        <div className="space-y-3">
+          {pageError ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
+          {listError ? (
+            <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              <span>Could not load the API keys. {getErrorMessage(listError, '')}</span>
+              <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
+            </div>
+          ) : null}
+        </div>
       ) : null}
       toolbar={(
         <div className="space-y-3">
