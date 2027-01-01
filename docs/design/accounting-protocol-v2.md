@@ -310,8 +310,8 @@ ready slot. A rollup row has one entry in each index, and a later update of the 
 not change the indexed columns.
 
 In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, a
-lifetime read of three keys decreased from approximately 2,000 ms to less than 60 ms.
-A read of 500 organizations with no usage used 53 ms. Each new index used less than
+lifetime read of three keys decreased from approximately 2,000 ms to less than 130 ms.
+A read of 500 organizations with no usage used less than 60 ms. Each new index used less than
 0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. The reporting
 worker does these writes, not the inference path. There is no new usage-fact index and
 no per-request counter write.
