@@ -63,9 +63,11 @@ The key budget resets every day at 00:00 UTC. When the key spends its daily budg
 
 **Today** on the page shows the spend since the last reset. An open page reads the spend again immediately after the reset. Without native accounting, the page shows $0.00 after 00:00 UTC, before the next request resets the stored value.
 
-If the gateway cannot read the spend of a key, the page shows **Unavailable** for that key. The total then shows **at least** before the known spend, and how many keys have no spend value. With native accounting, a key also shows **Unavailable** after 00:00 UTC until the page reads the spend of the new day.
+If the gateway cannot read the spend of a key, the page shows **Unavailable** for that key. The total then shows **at least** before the known spend, and how many keys have no spend value. Select **Retry** in the message to read the spend again. With native accounting, a key also shows **Unavailable** after 00:00 UTC until the page reads the spend of the new day.
 
-The page lists a maximum of 200 keys. If there are more keys, the total is only for the keys on the page, and its label shows their number.
+The total is for the active keys that match the filters. It shows the sum of their budgets only when each of these keys has a budget.
+
+The page lists a maximum of 200 keys. If there are more keys, the **Agent** filter and the total use only the keys on the page. The total then shows the number of active keys in it. To find other keys, search by key name or select a team.
 
 !!! note
     For a self-service key, the team budget ceiling applies to each day. A member can also revoke a key and create a new one. Use team and organization budgets as the total limit.

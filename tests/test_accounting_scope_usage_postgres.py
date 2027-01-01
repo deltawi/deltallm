@@ -62,10 +62,10 @@ async def _checkpoint(db, projection, generation=_GENERATION, updated_at=None):
 
 
 async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
-    """Add facts for 70 days, their rollups, and legacy rows for some of them.
+    """Add facts for 70 days, their rollups, and older legacy rows without a fact.
 
-    ``copied`` adds the checkpoints that the two projectors need before one charge
-    can be in the legacy log and in the facts.
+    ``copied`` also adds some of the facts to the legacy log, more legacy rows without
+    a fact at the same times, and the checkpoints of the two projectors.
     """
 
     await db.execute_raw(
@@ -91,23 +91,25 @@ async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
         "WHERE api_key='key:'||$1 GROUP BY 1,2,3,4,5,6,7,8",
         tag,
     )
-    # Every fifth fact is also in the legacy log. Its time there can differ by
-    # days. The other rows have no fact.
+    # Every fifth fact is also in the legacy log. Its time there has no time zone,
+    # and can differ by the largest offset.
     await db.execute_raw(
         "INSERT INTO deltallm_spendlog_events(id,request_id,call_type,api_key,user_id,team_id,"
         "organization_id,model,spend,start_time,end_time) "
         "SELECT event_id,request_id,call_type,api_key,user_id,team_id,organization_id,model,spend,"
-        "(start_time AT TIME ZONE 'UTC')-(accounting_sequence%3)*interval '2 days',"
+        "(start_time AT TIME ZONE 'UTC')+(accounting_sequence%3-1)*interval '15:59:59',"
         "end_time AT TIME ZONE 'UTC' FROM deltallm_accounting_usage_facts_v2 "
-        "WHERE api_key='key:'||$1 AND split_part(event_id,':',2)::integer%5=0 "
+        "WHERE $2 AND api_key='key:'||$1 AND split_part(event_id,':',2)::integer%5=0 "
         "UNION ALL SELECT 'old:'||$1||i,'r','completion','key:'||$1,'user:'||$1,'team:'||$1,"
         "'org:'||$1,'m',3,TIMESTAMP '2026-03-01'-i*interval '9 days',TIMESTAMP '2026-03-01' "
-        "FROM generate_series(0,40) i",
+        "FROM generate_series(CASE WHEN $2 THEN 0 ELSE 8 END,40) i",
         tag,
+        copied,
     )
     if copied:
-        await _checkpoint(db, AccountingProjectionWorker.PROJECTION_NAME)
-        await _checkpoint(db, READ_MODEL_PROJECTION)
+        # The time of a charge comes from its caller. It can be later than the copy.
+        for projection in (AccountingProjectionWorker.PROJECTION_NAME, READ_MODEL_PROJECTION):
+            await _checkpoint(db, projection, updated_at="2025-12-20T00:00:00+00:00")
 
 
 async def _remove_usage(db, tag):
@@ -217,14 +219,10 @@ _COMPATIBILITY = AccountingProjectionWorker.PROJECTION_NAME
     [
         pytest.param([], id="native-only"),
         # The facts are from a later generation than the copies.
-        pytest.param([(_COMPATIBILITY, _GENERATION - 1, None)], id="old-generation"),
-        # The facts are from the same generation, but the copies stopped before.
+        pytest.param([(_COMPATIBILITY, _GENERATION - 1)], id="old-generation"),
         pytest.param(
-            [
-                (_COMPATIBILITY, _GENERATION, "2025-12-20T00:00:00+00:00"),
-                (READ_MODEL_PROJECTION, _GENERATION, None),
-            ],
-            id="copies-stopped",
+            [(_COMPATIBILITY, _GENERATION), (READ_MODEL_PROJECTION, _GENERATION)],
+            id="same-generation",
         ),
     ],
 )
@@ -236,9 +234,9 @@ async def test_native_usage_does_not_increase_the_read_for_copied_charges(
     tag = uuid4().hex
     try:
         await _seed_usage(db, tag, copied=False)
-        await db.execute_raw("DELETE FROM deltallm_spendlog_events WHERE api_key='key:'||$1", tag)
-        for checkpoint in checkpoints:
-            await _checkpoint(db, *checkpoint)
+        for projection, generation in checkpoints:
+            # The newest facts are less than one day after the last copy.
+            await _checkpoint(db, projection, generation, "2026-03-11T12:00:00+00:00")
         totals, read = await _rows_read(
             db, lambda tx: _usage(tx, "api_key", [f"key:{tag}"], [(None, None)], [True])
         )
@@ -248,8 +246,10 @@ async def test_native_usage_does_not_increase_the_read_for_copied_charges(
             "WHERE api_key='key:'||$1 AND bucket_kind='month'",
             tag,
         )
-        # One index entry and one table row for each month rollup, and no facts.
-        assert read == 2 * rollups[0]["count"]
+        # One index entry and one table row for each month rollup. A generation with
+        # both checkpoints also needs the first fact, but no other fact or legacy row.
+        first_fact = len(checkpoints) == 2
+        assert read == 2 * (rollups[0]["count"] + first_fact)
     finally:
         await _remove_usage(db, tag)
 

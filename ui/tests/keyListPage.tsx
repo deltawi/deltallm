@@ -24,8 +24,15 @@ export const click = async (label: string) => {
   await settle();
 };
 
+/** A response that the test holds until it calls `release`. */
+export const held = () => {
+  let release!: (response: Response) => void;
+  const response = new Promise<Response>((resolve) => { release = resolve; });
+  return { response, release: async (value: Response) => { await act(async () => release(value)); await settle(); } };
+};
+
 /** Render a page that reads `/ui/api/keys`. Each other read returns an empty list. */
-export async function withKeyListPage(element: ReactElement, listKeys: (query: URLSearchParams) => Response, run: () => Promise<void>) {
+export async function withKeyListPage(element: ReactElement, listKeys: (query: URLSearchParams) => Response | Promise<Response>, run: () => Promise<void>) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
   Object.defineProperty(dom.window.HTMLElement.prototype, 'attachEvent', { configurable: true, value() {} });
   Object.defineProperty(dom.window.HTMLElement.prototype, 'detachEvent', { configurable: true, value() {} });

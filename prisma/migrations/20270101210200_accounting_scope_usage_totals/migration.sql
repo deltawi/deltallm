@@ -10,10 +10,10 @@
 -- 3. Subtract the facts from the period end to the end of that last day. In a
 --    current period this part is almost empty.
 -- 4. A current legacy balance already contains the charges that the
---    compatibility projector copied. Subtract those facts by their event ID.
---    Only a generation that both projectors processed can have such facts. The
---    copies stopped at the last checkpoint update of the compatibility
---    projector. Thus later native traffic does not increase this part.
+--    compatibility projector copied. Subtract those facts. Only a generation
+--    that both projectors processed can have such facts. Read the legacy rows
+--    of the scope, then find each fact by its event ID. A native charge adds no
+--    legacy row. Thus later native traffic does not increase this part.
 --
 -- ORDER BY with enable_sort=off makes the planner read the index that starts
 -- with the scope column. Statistics alone can make it select the global time
@@ -30,7 +30,6 @@ DECLARE
         WHEN 'api_key' THEN 'api_key' WHEN 'user' THEN 'user_id'
         WHEN 'team' THEN 'team_id' WHEN 'organization' THEN 'organization_id' END;
     copied_generations BIGINT[];
-    copied_until TIMESTAMPTZ;
 BEGIN
     IF scope_column IS NULL OR COALESCE(cardinality(p_scope_ids),0) NOT BETWEEN 1 AND 500
        OR cardinality(p_period_starts) IS DISTINCT FROM cardinality(p_scope_ids)
@@ -42,9 +41,7 @@ BEGIN
        ) THEN
         RAISE EXCEPTION 'accounting_scope_usage_page' USING ERRCODE='P0001';
     END IF;
-    -- One day is more than a worker lease and the clock difference of two hosts.
-    SELECT array_agg(DISTINCT c.generation),max(c.updated_at)+interval '1 day'
-    INTO copied_generations,copied_until
+    SELECT array_agg(DISTINCT c.generation) INTO copied_generations
     FROM deltallm_accounting_projection_checkpoints c
     WHERE c.projection_name='legacy-spend-audit-v1' AND c.protocol_name='primary'
       AND EXISTS (
@@ -92,22 +89,34 @@ BEGIN
             ) f
         ) after_end
         CROSS JOIN LATERAL (
+            -- A legacy time has no time zone. It can differ from the fact time
+            -- by the offset of a time zone, which is always less than one day.
             SELECT sum(f.spend_exact) AS spend FROM (
-                SELECT f.spend_exact,f.event_id FROM deltallm_accounting_usage_facts_v2 f
-                WHERE wanted.legacy_current AND $6 IS NOT NULL
+                SELECT f.start_time FROM deltallm_accounting_usage_facts_v2 f
+                WHERE wanted.legacy_current AND $5 IS NOT NULL
                   AND f.%1$I=ANY(ARRAY[wanted.scope_id])
                   AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
-                  AND f.start_time<LEAST(wanted.ends_at,$6)
-                  AND f.protocol_generation=ANY($5)
-                ORDER BY f.%1$I
-            ) f
+                  AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+                ORDER BY f.%1$I,f.start_time LIMIT 1
+            ) first_fact
             CROSS JOIN LATERAL (
-                SELECT 1 FROM deltallm_spendlog_events legacy
-                WHERE legacy.id=f.event_id OFFSET 0
+                SELECT l.id FROM deltallm_spendlog_events l
+                WHERE l.%1$I=ANY(ARRAY[wanted.scope_id])
+                  AND l.start_time>=(first_fact.start_time-interval '1 day')
+                      AT TIME ZONE 'UTC'
+                  AND l.start_time<(COALESCE(wanted.ends_at,'infinity')+interval '1 day')
+                      AT TIME ZONE 'UTC'
+                ORDER BY l.%1$I
             ) legacy
+            CROSS JOIN LATERAL (
+                SELECT copy.* FROM deltallm_accounting_usage_facts_v2 copy
+                WHERE copy.event_id=legacy.id OFFSET 0
+            ) f
+            WHERE f.protocol_generation=ANY($5) AND f.%1$I=wanted.scope_id
+              AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+              AND f.start_time<COALESCE(wanted.ends_at,'infinity')
         ) copied
     $query$,scope_column)
-    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations,
-        copied_until;
+    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations;
 END;
 $$;

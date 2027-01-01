@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import CodingAgentsAdmin from '../src/components/coding-agents/CodingAgentsAdmin';
 import ConnectCodingAgent from '../src/components/coding-agents/ConnectCodingAgent';
-import { click, keyPage, pageText, settle, unavailable, withKeyListPage } from './keyListPage';
+import { button, click, held, keyPage, pageText, settle, unavailable, withKeyListPage } from './keyListPage';
 
 const DAY_MS = 86_400_000;
 
@@ -10,6 +10,8 @@ const key = (name: string, spend: number | null, maxBudget: number | null, reset
   token: `hash-of-${name}`, key_name: name, team_id: 'team-1', team_alias: 'Search', spend, max_budget: maxBudget, expires: null,
   budget_duration: '1d', budget_reset_at: new Date(Date.now() + resetIn).toISOString(), coding_agent: { agent: 'codex' },
 });
+
+const pages = [<CodingAgentsAdmin />, <ConnectCodingAgent />];
 
 const rows = () => [...document.querySelectorAll('tbody tr')].map((row) => row.textContent ?? '');
 
@@ -21,26 +23,63 @@ test('a zero budget is a limit, not "no limit"', async () => {
     assert.ok(zeroUnknown.includes('Unavailable / $0'));
     assert.ok(uncapped.includes('$1.50 / no limit'));
     assert.ok(uncappedUnknown.includes('Unavailable / no limit'));
-    assert.ok(pageText().includes('Today at least $3.00 of $0.00'));
+    assert.ok(pageText().includes('Today at least $3.00 · 2 without a spend value'));
   });
   await withKeyListPage(<ConnectCodingAgent />, () => keyPage(keys), async () => {
     assert.ok(pageText().includes('Today $1.50 / $0') && pageText().includes('Today unavailable / $0'));
   });
 });
 
-test('the total names the keys that it contains when there are more pages', async () => {
-  const keys = [key('first', 1, 10), key('second', 2, 10)];
+test('the total has a limit only when each key has a budget', async () => {
+  const total = async (keys: unknown[], expected: RegExp) => {
+    await withKeyListPage(<CodingAgentsAdmin />, () => keyPage(keys), async () => assert.match(pageText(), expected));
+  };
+  await total([key('zero', 1, 0), key('capped', 2, 10)], /Today \$3\.00 of \$10\.00/);
+  await total([key('zero', 1, 0)], /Today \$1\.00 of \$0\.00/);
+  await total([key('uncapped', 1, null), key('zero', 1, 0), key('capped', 2, 10)], /Today \$4\.00(?! of)/);
+});
+
+test('the page names the keys that it contains when there are more pages', async () => {
+  const keys = [
+    key('first', 1, 10),
+    key('second', 2, 10),
+    { ...key('expired', 4, 10), expires: new Date(Date.now() - DAY_MS).toISOString() },
+    { ...key('other', 8, 10), coding_agent: { agent: 'opencode' } },
+  ];
+  const filter = async (agent: string) => { await click('+ Agent'); await click(agent); };
   await withKeyListPage(<CodingAgentsAdmin />, () => keyPage(keys, { has_more: true }), async () => {
-    assert.ok(pageText().includes('First 2 keys today $3.00 of $20.00'));
+    assert.ok(pageText().includes('Today $11.00 of $30.00 · 3 active in the first 4 keys'));
+    await filter('Codex');
+    assert.ok(pageText().includes('Today $3.00 of $20.00 · 2 active in the first 4 keys'));
+  });
+  await withKeyListPage(<CodingAgentsAdmin />, () => keyPage(keys, { has_more: true }), async () => {
+    await filter('Other');
+    assert.ok(pageText().includes('No coding agent matches these filters in the first 4 keys.'));
   });
   await withKeyListPage(<CodingAgentsAdmin />, () => keyPage(keys), async () => {
-    assert.ok(pageText().includes('Today $3.00 of $20.00') && !pageText().includes('First'));
+    assert.ok(pageText().includes('Today $11.00 of $30.00') && !pageText().includes('the first'));
+    await filter('Other');
+    assert.ok(pageText().includes('No coding agent matches these filters.'));
   });
+});
+
+test('the operator can read an unknown spend again when the key has no reset time', async () => {
+  for (const element of pages) {
+    let spend: number | null = null;
+    const list = () => keyPage([{ ...key('stuck', spend, 10), budget_reset_at: null }]);
+    await withKeyListPage(element, list, async () => {
+      assert.ok(document.querySelector('[role="status"]')?.textContent?.includes('cannot read the spend of 1 key on this page'));
+      spend = 2.25;
+      await click('Retry');
+      assert.ok(pageText().includes('$2.25') && !/unavailable/i.test(pageText()));
+      assert.equal(button('Retry'), undefined);
+    });
+  }
 });
 
 test('a native balance of an ended period is unknown, and an old counter is zero', async () => {
   const keys = [key('ended', 4.5, 10, -1)];
-  for (const element of [<CodingAgentsAdmin />, <ConnectCodingAgent />]) {
+  for (const element of pages) {
     await withKeyListPage(element, () => keyPage(keys), async () => {
       assert.match(pageText(), /unavailable/i);
       assert.ok(!pageText().includes('$0.00') && !pageText().includes('$4.50'));
@@ -52,19 +91,28 @@ test('a native balance of an ended period is unknown, and an old counter is zero
 });
 
 test('an open page reads the new balance when the period ends', async () => {
-  for (const element of [<CodingAgentsAdmin />, <ConnectCodingAgent />]) {
+  for (const element of pages) {
     const ends = Date.now() + 300;
-    const list = () => keyPage([Date.now() < ends ? key('daily', 4.5, 10, ends - Date.now()) : key('daily', 0.25, 10)]);
+    const waiting = held();
+    const list = () => (Date.now() < ends ? keyPage([key('daily', 4.5, 10, ends - Date.now())]) : waiting.response);
     await withKeyListPage(element, list, async () => {
       assert.ok(pageText().includes('$4.50'));
-      for (let wait = 0; wait < 200 && !pageText().includes('$0.25'); wait += 1) await settle();
-      assert.ok(pageText().includes('$0.25') && !pageText().includes('$4.50'));
+      const until = async (text: RegExp) => {
+        for (let wait = 0; wait < 200 && !text.test(pageText()); wait += 1) await settle();
+        assert.match(pageText(), text);
+      };
+      // The old spend goes away at the end of the period, not when the new balance arrives.
+      await until(/unavailable/i);
+      assert.ok(!pageText().includes('$4.50') && Date.now() < ends + 900);
+      await waiting.release(keyPage([key('daily', 0.25, 10)]));
+      await until(/\$0\.25/);
+      assert.ok(!/unavailable/i.test(pageText()));
     });
   }
 });
 
 test('a failed read shows the error and a retry, not an empty page', async () => {
-  for (const element of [<CodingAgentsAdmin />, <ConnectCodingAgent />]) {
+  for (const element of pages) {
     let fail = true;
     await withKeyListPage(element, () => (fail ? unavailable() : keyPage([key('daily', 4.5, 10)])), async () => {
       assert.ok(pageText().includes('Budget balances are temporarily unavailable'));

@@ -198,7 +198,7 @@ export function currentPeriodSpend(key: PeriodBalance, now = Date.now(), nativeB
   return Number(key.spend) || 0;
 }
 
-const READ_AFTER_RESET_MS = 1_000;
+export const READ_AFTER_RESET_MS = 1_000;
 const READ_ENDED_PERIOD_MS = 30_000;
 // A browser runs a timer with a longer delay immediately.
 const MAX_TIMER_MS = 2 ** 31 - 1;

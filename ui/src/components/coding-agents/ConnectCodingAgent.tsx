@@ -3,6 +3,7 @@ import { SquareTerminal } from 'lucide-react';
 import Button from '../Button';
 import ConfirmDialog from '../ConfirmDialog';
 import { IndexShell } from '../admin/shells';
+import UnknownSpendNotice from '../api-keys/UnknownSpendNotice';
 import { Skeleton } from '../usage/ReportBits';
 import AgentSetupPanel from './AgentSetupPanel';
 import KeySetupDrawer from './KeySetupDrawer';
@@ -13,6 +14,7 @@ import { useApi } from '../../lib/hooks';
 import { useAuth } from '../../lib/auth';
 import { keys, teams, type ApiKey } from '../../lib/api';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
+import { countUnknownSpend } from '../../lib/apiKeySpend';
 import { useBalanceRefresh } from '../../lib/balanceRefresh';
 import {
   CODING_AGENTS,
@@ -97,8 +99,7 @@ export default function ConnectCodingAgent() {
   useEffect(() => setMainModel(defaultAgentModels(agent, models).main), [agent, models]);
 
   const myKeys = useApi((signal) => keys.list({ coding_agent: true, my_keys: true, limit: 100 }, signal), []);
-  const now = Date.now();
-  useBalanceRefresh(myKeys.data, myKeys.refetch);
+  const now = useBalanceRefresh(myKeys.data, myKeys.refetch);
 
   const create = async () => {
     const amount = Number(budget);
@@ -143,6 +144,7 @@ export default function ConnectCodingAgent() {
 
   const expiryLabel = expiryChoices.find((option) => option.days === expiryDays)?.label ?? '';
   const agentKeys = myKeys.data?.data ?? [];
+  const unknownSpendCount = myKeys.error ? 0 : countUnknownSpend(agentKeys);
 
   let body: React.ReactNode;
   if (teamList.loading && !teamList.data) {
@@ -256,6 +258,7 @@ export default function ConnectCodingAgent() {
         {body}
         <section aria-labelledby="my-agent-keys" className="grid gap-2">
           <h2 id="my-agent-keys" className="text-[13px] font-semibold text-gray-900">Your agent keys</h2>
+          {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={myKeys.refetch} /> : null}
           <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
             {myKeys.loading && !myKeys.data ? (
               <div className="grid gap-2 p-4">{Array.from({ length: 2 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}</div>

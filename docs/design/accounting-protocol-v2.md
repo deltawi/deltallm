@@ -295,13 +295,15 @@ the function. Only the index that starts with this column gives that order. Thus
 traffic of one tenant does not increase the read of another tenant.
 
 A current legacy balance already contains the charges that the compatibility projector
-copied to the legacy log. The function subtracts those facts. It finds them by event ID,
-because the two records can have different times. Each projector makes checkpoints for a
-generation before it writes. Thus only a generation with the checkpoints of both
-projectors can have a copied fact. The compatibility projector updates its checkpoint
-after each copy. The function reads the facts of these generations until one day after
-the last update. Later native traffic does not increase this part. A database that always
-used native execution reads no facts for it. Do not delete projection checkpoints.
+copied to the legacy log. The function subtracts those facts. Each projector makes
+checkpoints for a generation before it writes. Thus only a generation with the
+checkpoints of both projectors can have a copied fact. For such a generation, the
+function reads the legacy rows of the scope, and finds each fact by its event ID. It
+starts one day before the first fact of the scope in the period, and stops one day after
+the period end. A legacy time has no time zone, so it can differ from the fact time by
+the offset of a time zone. A native charge adds no legacy row. Thus later native traffic
+does not increase this part. A database that always used native execution reads no legacy
+rows for it. Do not delete projection checkpoints.
 
 The function needs a key index and a user index on the rollups. Organizations and
 teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
@@ -312,7 +314,8 @@ not change the indexed columns.
 
 In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, a
 lifetime read of three keys decreased from approximately 2,000 ms to less than 20 ms.
-A read of 500 organizations with no usage used less than 20 ms. Each new index used less than
+A read of 500 organizations with no usage used less than 20 ms. With 50,000 copied
+charges, the lifetime read used approximately 400 ms. Each new index used less than
 0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. The reporting
 worker does these writes, not the inference path. There is no new usage-fact index and
 no per-request counter write.

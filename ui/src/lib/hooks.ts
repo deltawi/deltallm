@@ -56,3 +56,19 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
 
   return { data: dataPrincipal.current === principal ? data : null, error, loading, refetch };
 }
+
+/**
+ * Read a list that has filters. `data` is only for the current query.
+ *
+ * useApi keeps the last successful response. After a filter change, those rows are wrong until the new
+ * response arrives, and also after a failure and during its retry. Keep the same query object while the
+ * filters do not change.
+ */
+export function useApiList<Q, T>(query: Q, read: (query: Q, signal: AbortSignal) => Promise<T>) {
+  const { data: loaded, loading, error, refetch } = useApi(
+    async (signal) => ({ query, page: await read(query, signal) }),
+    [query],
+  );
+  const data = loaded?.query === query ? loaded.page : null;
+  return { data, error, loading: loading || (!data && !error), refetch };
+}

@@ -619,6 +619,7 @@ async def list_keys(
         return {
             "data": [],
             "pagination": {"total": 0, "limit": limit, "offset": offset, "has_more": False},
+            "native_balances": native_accounting,
         }
 
     if search:

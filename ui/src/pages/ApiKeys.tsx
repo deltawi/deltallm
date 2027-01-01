@@ -4,7 +4,7 @@ import Button from '../components/Button';
 import KeyRevocationNotice from '../components/KeyRevocationNotice';
 import type { KeyRemovalResult } from '../lib/api/keyRevocations';
 import { useState, useEffect, useMemo } from 'react';
-import { useApi } from '../lib/hooks';
+import { useApi, useApiList } from '../lib/hooks';
 import { keys, organizations, serviceAccounts, teams } from '../lib/api';
 import {
   assetAccessLoadErrorMessage,
@@ -24,10 +24,12 @@ import ApiKeysMobileList from '../components/api-keys/ApiKeysMobileList';
 import ApiKeysFilterBar, { ApiKeysSortControl } from '../components/api-keys/ApiKeysFilterBar';
 import ApiKeyEditorDialog from '../components/api-keys/ApiKeyEditorDialog';
 import ApiKeySecretDialog from '../components/api-keys/ApiKeySecretDialog';
+import KeyBudgetBar from '../components/api-keys/KeyBudgetBar';
+import UnknownSpendNotice from '../components/api-keys/UnknownSpendNotice';
 import type { KeyTeamOption as TeamOption } from '../components/api-keys/ApiKeyDetailsFields';
 import { emptyKeyForm, keyMutationPayload, validateKeyForm, type KeyFormState } from '../lib/apiKeyForm';
 import { keyLastUsedDisplay } from '../lib/apiKeyLastUsed';
-import { SPEND_UNAVAILABLE_HELP } from '../lib/apiKeySpend';
+import { countUnknownSpend, SPEND_UNAVAILABLE_HELP } from '../lib/apiKeySpend';
 import {
   DEFAULT_KEY_LIST_SORT,
   EMPTY_KEY_LIST_FILTERS,
@@ -68,16 +70,13 @@ function maskKey(token: string) {
 function BudgetBar({ spend, max_budget }: { spend: number | null; max_budget: number | null }) {
   if (spend == null) return <span className="text-xs text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable <span className="text-gray-400">/ {max_budget == null ? 'No limit' : `$${max_budget}`}</span></span>;
   if (max_budget == null) return <span className="text-gray-400 text-xs">No limit</span>;
-  const pct = max_budget > 0 ? Math.min(100, (spend / max_budget) * 100) : 100;
   return (
     <div className="w-24">
       <div className="flex justify-between text-xs mb-0.5">
         <span>${spend.toFixed(2)}</span>
         <span className="text-gray-400">${max_budget}</span>
       </div>
-      <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-        <div className={`h-full rounded-full ${pct > 90 ? 'bg-red-500' : pct > 70 ? 'bg-yellow-500' : 'bg-blue-500'}`} style={{ width: `${pct}%` }} />
-      </div>
+      <KeyBudgetBar spend={spend} maxBudget={max_budget} />
     </div>
   );
 }
@@ -105,12 +104,7 @@ export default function ApiKeys() {
     () => ({ search, my_keys: myKeysMode || undefined, ...keyListQuery(filters, listSort), limit: pageSize, offset: pageOffset }),
     [search, myKeysMode, filters, listSort, pageOffset],
   );
-  const { data: loaded, loading, error: listError, refetch } = useApi(
-    async (signal) => ({ query: listQuery, page: await keys.list(listQuery, signal) }),
-    [listQuery],
-  );
-  // useApi keeps the last successful page. After a failure, that page can be for other filters.
-  const result = listError && loaded?.query !== listQuery ? null : loaded?.page;
+  const { data: result, loading, error: listError, refetch } = useApiList(listQuery, keys.list);
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
   const items = result?.data || [];
   const pagination = result?.pagination;
@@ -546,7 +540,7 @@ export default function ApiKeys() {
     ? assetAccessLoadErrorMessage((editItem ? editAssetAccessError : null) || activeAssetAccessError)
     : null;
 
-  const unknownSpendCount = listError ? 0 : (result?.data ?? []).filter((row) => row.spend == null).length;
+  const unknownSpendCount = listError ? 0 : countUnknownSpend(items);
   const emptyMessage = listError
     ? 'The API keys did not load'
     : filtering
@@ -587,12 +581,7 @@ export default function ApiKeys() {
               <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
             </div>
           ) : null}
-          {unknownSpendCount > 0 ? (
-            <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
-              <span>The gateway cannot read the spend of {unknownSpendCount} {unknownSpendCount === 1 ? 'key' : 'keys'} on this page now.</span>
-              <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
-            </div>
-          ) : null}
+          {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={refetch} /> : null}
         </div>
       ) : null}
       toolbar={(

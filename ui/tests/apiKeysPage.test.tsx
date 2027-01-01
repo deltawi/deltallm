@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ApiKeys from '../src/pages/ApiKeys';
-import { button, click, keyPage, pageText, unavailable, withKeyListPage } from './keyListPage';
+import { button, click, held, keyPage, pageText, unavailable, withKeyListPage } from './keyListPage';
 
 const key = (name: string, spend: number | null, maxBudget: number | null = 10) => ({
   token: `hash-of-${name}`, key_name: name, team_id: 'team-1', team_alias: 'Search', spend, max_budget: maxBudget,
   rpm_limit: null, tpm_limit: null, rph_limit: null, rpd_limit: null, tpd_limit: null, expires: null,
 });
 
-const withPage = (listKeys: (query: URLSearchParams) => Response, run: () => Promise<void>) => withKeyListPage(<ApiKeys />, listKeys, run);
+const withPage = (listKeys: (query: URLSearchParams) => Response | Promise<Response>, run: () => Promise<void>) => withKeyListPage(<ApiKeys />, listKeys, run);
 
 test('a key with an unknown spend stays in the list and never shows $0', async () => {
   const keys = [key('capped', null), key('uncapped', null, null), key('zero-cap', null, 0), key('healthy', 4.5), key('healthy-uncapped', 4.5, null)];
@@ -22,6 +22,17 @@ test('a key with an unknown spend stays in the list and never shows $0', async (
     assert.ok(!rows[4].includes('Unavailable'));
     // The mobile list is a second renderer of the same rows.
     assert.equal(pageText().match(/Unavailable/g)?.length, 6);
+  });
+});
+
+test('the table and the mobile list draw the same budget bar', async () => {
+  const keys = [key('zero-cap', 0, 0), key('zero-cap-used', 4.5, 0), key('half', 5), key('high', 8), key('over', 12)];
+  await withPage(() => keyPage(keys), async () => {
+    const bars = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)]
+      .filter((bar) => bar.style.width).map((bar) => [bar.style.width, bar.className.match(/bg-\w+/)?.[0]]);
+    const expected = [['100%', 'bg-red'], ['100%', 'bg-red'], ['50%', 'bg-blue'], ['80%', 'bg-yellow'], ['100%', 'bg-red']];
+    assert.deepEqual(bars('tbody div'), expected);
+    assert.deepEqual(bars('[class="md:hidden"] div'), expected);
   });
 });
 
@@ -51,7 +62,9 @@ test('a failed list shows the error and a retry, not an empty list', async () =>
 
 test('a failed list never shows the keys of other filters', async () => {
   let fail = false;
-  const list = (query: URLSearchParams) => (fail ? unavailable() : keyPage([key(query.get('my_keys') === 'true' ? 'my-key' : 'team-key', 4.5)]));
+  let waiting: ReturnType<typeof held> | null = null;
+  const names = (query: URLSearchParams) => keyPage([key(query.get('my_keys') === 'true' ? 'my-key' : 'team-key', 4.5)]);
+  const list = (query: URLSearchParams) => (waiting ? waiting.response : fail ? unavailable() : names(query));
   await withPage(list, async () => {
     await click('My Keys');
     assert.ok(pageText().includes('my-key'));
@@ -60,9 +73,16 @@ test('a failed list never shows the keys of other filters', async () => {
     assert.ok(pageText().includes('Could not load the API keys.') && !pageText().includes('my-key'));
     assert.equal(document.querySelectorAll('tbody button').length, 0);
 
-    fail = false;
+    // The table and the mobile list also hide those keys while the page reads the list again.
+    waiting = held();
     await click('Retry');
+    assert.ok(!pageText().includes('Could not load the API keys.') && !pageText().includes('my-key'));
+    await waiting.release(names(new URLSearchParams()));
     assert.ok(pageText().includes('team-key') && !pageText().includes('my-key'));
+
+    waiting = held();
+    await click('My Keys');
+    assert.ok(!pageText().includes('team-key') && !pageText().includes('No API keys'));
   });
 });
 
