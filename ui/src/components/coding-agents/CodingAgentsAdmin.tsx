@@ -13,9 +13,9 @@ import { useApi, useApiList } from '../../lib/hooks';
 import { keys, teams, type ApiKey, type TeamRecord } from '../../lib/api';
 import type { KeyRemovalResult } from '../../lib/api/keyRevocations';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
-import { budgetUsedPercent, countUnknownSpend, SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
+import { budgetUsedPercent, countUnknownSpend, currentPeriodSpend, periodSpendTotal, SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
 import { useBalanceRefresh } from '../../lib/balanceRefresh';
-import { CODING_AGENTS, codingAgentInfo, currentPeriodSpend, periodSpendTotal, type CodingAgentId } from '../../lib/codingAgentSetup';
+import { CODING_AGENTS, codingAgentInfo, type CodingAgentId } from '../../lib/codingAgentSetup';
 import { navSectionLabel } from '../../lib/navigation';
 
 const HEAD = 'whitespace-nowrap border-b border-gray-200 px-2.5 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-500';

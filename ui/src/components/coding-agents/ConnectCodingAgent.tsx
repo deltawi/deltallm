@@ -14,13 +14,12 @@ import { useApi } from '../../lib/hooks';
 import { useAuth } from '../../lib/auth';
 import { keys, teams, type ApiKey } from '../../lib/api';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
-import { countUnknownSpend } from '../../lib/apiKeySpend';
+import { countUnknownSpend, currentPeriodSpend } from '../../lib/apiKeySpend';
 import { useBalanceRefresh } from '../../lib/balanceRefresh';
 import {
   CODING_AGENTS,
   codingAgentInfo,
   codingAgentKeyName,
-  currentPeriodSpend,
   defaultAgentModels,
   defaultSmallModel,
   expiryFromDays,

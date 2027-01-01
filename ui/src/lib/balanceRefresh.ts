@@ -1,6 +1,20 @@
 import { useEffect, useState } from 'react';
 import type { ApiKey } from './api';
-import { nextBalanceRead, READ_AFTER_RESET_MS } from './codingAgentSetup';
+import { nextBalanceRead, READ_AFTER_RESET_MS } from './apiKeySpend';
+
+// A browser runs a timer with a longer delay immediately.
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Run a function at a time that can be more than one timer away. Returns a function that cancels it. */
+function runAt(time: number, run: () => void): () => void {
+  let timer = 0;
+  const wait = () => {
+    const delay = time - Date.now();
+    timer = delay > MAX_TIMER_MS ? window.setTimeout(wait, MAX_TIMER_MS) : window.setTimeout(run, delay);
+  };
+  wait();
+  return () => window.clearTimeout(timer);
+}
 
 /**
  * Read the list again when a budget period ends, so an open page does not keep an old balance.
@@ -18,11 +32,11 @@ export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: bool
     if (delay == null) return;
     const periodEnd = start + delay - READ_AFTER_RESET_MS;
     // A timer can run one millisecond before the clock shows its time.
-    const clock = window.setTimeout(() => setNow(Math.max(Date.now(), periodEnd)), periodEnd - start);
-    const read = window.setTimeout(refetch, delay);
+    const cancelClock = runAt(periodEnd, () => setNow(Math.max(Date.now(), periodEnd)));
+    const cancelRead = runAt(start + delay, refetch);
     return () => {
-      window.clearTimeout(clock);
-      window.clearTimeout(read);
+      cancelClock();
+      cancelRead();
     };
   }, [page, refetch]);
   return now;

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import ApiKeys from '../src/pages/ApiKeys';
-import { button, click, held, keyPage, pageText, unavailable, withKeyListPage } from './keyListPage';
+import { button, click, held, keyPage, pageText, settle, unavailable, withKeyListPage } from './keyListPage';
 
 const key = (name: string, spend: number | null, maxBudget: number | null = 10) => ({
   token: `hash-of-${name}`, key_name: name, team_id: 'team-1', team_alias: 'Search', spend, max_budget: maxBudget,
@@ -44,6 +44,31 @@ test('the operator can read an unknown spend again without a page reload', async
     await click('Retry');
     assert.ok(pageText().includes('$2.25') && !pageText().includes('Unavailable'));
     assert.equal(button('Retry'), undefined);
+  });
+});
+
+test('both lists show a native balance only for its budget period', async () => {
+  const daily = (spend: number, reset: number) => ({ ...key('daily', spend), budget_duration: '1d', budget_reset_at: new Date(reset).toISOString() });
+  const shown = (text: string) => [document.querySelector('tbody'), document.querySelector('[class="md:hidden"]')].map((list) => list?.textContent?.includes(text));
+  const both = [true, true];
+  const none = [false, false];
+  // The period ended before the response arrived.
+  await withPage(() => keyPage([daily(4.5, Date.now() - 1)]), async () => {
+    assert.deepEqual([shown('Unavailable'), shown('$4.50')], [both, none]);
+  });
+  await withPage(() => keyPage([daily(4.5, Date.now() - 1)], { native_balances: false }), async () => {
+    assert.deepEqual([shown('Unavailable'), shown('$4.50')], [none, both]);
+  });
+  // The period ends while the page is open.
+  const ends = Date.now() + 300;
+  const waiting = held();
+  await withPage(() => (Date.now() < ends ? keyPage([daily(4.5, ends)]) : waiting.response), async () => {
+    assert.deepEqual(shown('$4.50'), both);
+    for (let wait = 0; wait < 200 && !pageText().includes('Unavailable'); wait += 1) await settle();
+    assert.deepEqual([shown('Unavailable'), shown('$4.50')], [both, none]);
+    await waiting.release(keyPage([daily(0.25, Date.now() + 86_400_000)]));
+    for (let wait = 0; wait < 200 && !pageText().includes('$0.25'); wait += 1) await settle();
+    assert.deepEqual([shown('Unavailable'), shown('$0.25')], [none, both]);
   });
 });
 

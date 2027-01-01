@@ -106,7 +106,12 @@ def key_list_order_sql(
     elif sort_by == "expires":
         expression = "vt.expires"
     elif sort_by == "budget_used":
-        expression = f"CASE WHEN vt.max_budget > 0 THEN {_spend_sql(native_accounting)} / vt.max_budget::numeric END"
+        spend = _spend_sql(native_accounting)
+        # A known zero budget is fully used, as the key list shows it.
+        expression = (
+            f"CASE WHEN vt.max_budget > 0 THEN {spend} / vt.max_budget::numeric "
+            f"WHEN vt.max_budget = 0 AND {spend} IS NOT NULL THEN 1 END"
+        )
     else:
         expression = "vt.created_at"
     # Empty values (never used, no expiry, no budget) always go last, and the

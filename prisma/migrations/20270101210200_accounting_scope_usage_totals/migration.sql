@@ -11,9 +11,11 @@
 --    current period this part is almost empty.
 -- 4. A current legacy balance already contains the charges that the
 --    compatibility projector copied. Subtract those facts. Only a generation
---    that both projectors processed can have such facts. Read the legacy rows
---    of the scope, then find each fact by its event ID. A native charge adds no
---    legacy row. Thus later native traffic does not increase this part.
+--    that both projectors processed can have such facts. Compare only event
+--    IDs: without a start time, the two projectors use different times. Start
+--    from the smaller set: the facts of the period, or the legacy rows of the
+--    scope. A native charge adds no legacy row. Thus later native traffic, or a
+--    long legacy history, does not make this part slow on its own.
 --
 -- ORDER BY with enable_sort=off makes the planner read the index that starts
 -- with the scope column. Statistics alone can make it select the global time
@@ -89,32 +91,53 @@ BEGIN
             ) f
         ) after_end
         CROSS JOIN LATERAL (
-            -- A legacy time has no time zone. It can differ from the fact time
-            -- by the offset of a time zone, which is always less than one day.
-            SELECT sum(f.spend_exact) AS spend FROM (
-                SELECT f.start_time FROM deltallm_accounting_usage_facts_v2 f
+            -- A read that starts from more rows cannot complete in its time limit.
+            SELECT count(*) AS count FROM (
+                SELECT 1 FROM deltallm_spendlog_events l
                 WHERE wanted.legacy_current AND $5 IS NOT NULL
-                  AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                  AND l.%1$I=ANY(ARRAY[wanted.scope_id])
+                ORDER BY l.%1$I LIMIT 500000
+            ) l
+        ) legacy_rows
+        CROSS JOIN LATERAL (
+            SELECT count(*) AS count FROM (
+                SELECT 1 FROM deltallm_accounting_usage_facts_v2 f
+                WHERE legacy_rows.count>0 AND f.%1$I=ANY(ARRAY[wanted.scope_id])
                   AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
                   AND f.start_time<COALESCE(wanted.ends_at,'infinity')
-                ORDER BY f.%1$I,f.start_time LIMIT 1
-            ) first_fact
-            CROSS JOIN LATERAL (
-                SELECT l.id FROM deltallm_spendlog_events l
-                WHERE l.%1$I=ANY(ARRAY[wanted.scope_id])
-                  AND l.start_time>=(first_fact.start_time-interval '1 day')
-                      AT TIME ZONE 'UTC'
-                  AND l.start_time<(COALESCE(wanted.ends_at,'infinity')+interval '1 day')
-                      AT TIME ZONE 'UTC'
-                ORDER BY l.%1$I
-            ) legacy
-            CROSS JOIN LATERAL (
-                SELECT copy.* FROM deltallm_accounting_usage_facts_v2 copy
-                WHERE copy.event_id=legacy.id OFFSET 0
+                ORDER BY f.%1$I LIMIT legacy_rows.count+1
             ) f
-            WHERE f.protocol_generation=ANY($5) AND f.%1$I=wanted.scope_id
-              AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
-              AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+        ) period_facts
+        CROSS JOIN LATERAL (
+            SELECT sum(f.spend_exact) AS spend FROM (
+                SELECT f.spend_exact,f.protocol_generation FROM (
+                    SELECT f.event_id,f.spend_exact,f.protocol_generation
+                    FROM deltallm_accounting_usage_facts_v2 f
+                    WHERE period_facts.count BETWEEN 1 AND legacy_rows.count
+                      AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                      AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+                      AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+                    ORDER BY f.%1$I
+                ) f
+                CROSS JOIN LATERAL (
+                    SELECT 1 FROM deltallm_spendlog_events l WHERE l.id=f.event_id OFFSET 0
+                ) l
+                UNION ALL
+                SELECT f.spend_exact,f.protocol_generation FROM (
+                    SELECT l.id FROM deltallm_spendlog_events l
+                    WHERE period_facts.count>legacy_rows.count
+                      AND l.%1$I=ANY(ARRAY[wanted.scope_id])
+                    ORDER BY l.%1$I
+                ) l
+                CROSS JOIN LATERAL (
+                    SELECT f.* FROM deltallm_accounting_usage_facts_v2 f
+                    WHERE f.event_id=l.id OFFSET 0
+                ) f
+                WHERE f.%1$I=wanted.scope_id
+                  AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+                  AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+            ) f
+            WHERE f.protocol_generation=ANY($5)
         ) copied
     $query$,scope_column)
     USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations;

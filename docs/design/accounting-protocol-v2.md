@@ -264,7 +264,9 @@ the current period. These are control-pool reads: at most 500 authorized identit
 per page, one or two database calls, and a two-second page deadline. Legacy nested
 team lists use bounded pages under one response deadline. A missing finite-budget
 authority is unknown, not zero. The key list returns `null` for the spend and the
-reset time of that key, and keeps the other keys. All other reads return `503`.
+reset time of that key, and keeps the other keys. The organization, team, single-user
+and `GET /v1/key` reads return `503`. `GET /ui/api/principals` does not use native
+balances, and returns the retained legacy counter of the linked runtime user.
 A known JSON spend field remains numeric. Native usage can lag until reporting
 completes, and window balances can lag until grant settlement. Mutation receipts
 do not depend on a reporting refresh; use the GET response to obtain the current
@@ -297,13 +299,15 @@ traffic of one tenant does not increase the read of another tenant.
 A current legacy balance already contains the charges that the compatibility projector
 copied to the legacy log. The function subtracts those facts. Each projector makes
 checkpoints for a generation before it writes. Thus only a generation with the
-checkpoints of both projectors can have a copied fact. For such a generation, the
-function reads the legacy rows of the scope, and finds each fact by its event ID. It
-starts one day before the first fact of the scope in the period, and stops one day after
-the period end. A legacy time has no time zone, so it can differ from the fact time by
-the offset of a time zone. A native charge adds no legacy row. Thus later native traffic
-does not increase this part. A database that always used native execution reads no legacy
-rows for it. Do not delete projection checkpoints.
+checkpoints of both projectors can have a copied fact. The function compares only event
+IDs. For a charge without a start time, the compatibility projector uses its own clock
+and the native projector uses the end time, so the two times can differ by days. The
+function counts the legacy rows of the scope and the facts of the period, and does one
+lookup for each row of the smaller set. A native charge adds no legacy row. Thus later
+native traffic, or a long legacy history, does not make this part slow on its own. A
+scope with more than 500,000 rows in both sets can pass the read time limit. A database
+that always used native execution reads no legacy rows for it. Do not delete projection
+checkpoints.
 
 The function needs a key index and a user index on the rollups. Organizations and
 teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
@@ -314,11 +318,12 @@ not change the indexed columns.
 
 In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, a
 lifetime read of three keys decreased from approximately 2,000 ms to less than 20 ms.
-A read of 500 organizations with no usage used less than 20 ms. With 50,000 copied
-charges, the lifetime read used approximately 400 ms. Each new index used less than
-0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. The reporting
-worker does these writes, not the inference path. There is no new usage-fact index and
-no per-request counter write.
+A read of 500 organizations with no usage used less than 20 ms. In a generation that
+both projectors processed, with 50,000 copied charges more, the lifetime read used
+approximately 700 ms. There, a key with one fact and 1,000,000 legacy rows used less
+than 200 ms. Each new index used less than 0.4 MB. A full rewrite of all rollup rows
+took 0.02 ms more for each row. The reporting worker does these writes, not the
+inference path. There is no new usage-fact index and no per-request counter write.
 
 Deploy these additive migrations before the application update. Old application
 versions also receive the database fence and funded-grant scope data. Rollback

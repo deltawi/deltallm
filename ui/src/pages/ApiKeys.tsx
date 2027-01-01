@@ -29,7 +29,8 @@ import UnknownSpendNotice from '../components/api-keys/UnknownSpendNotice';
 import type { KeyTeamOption as TeamOption } from '../components/api-keys/ApiKeyDetailsFields';
 import { emptyKeyForm, keyMutationPayload, validateKeyForm, type KeyFormState } from '../lib/apiKeyForm';
 import { keyLastUsedDisplay } from '../lib/apiKeyLastUsed';
-import { countUnknownSpend, SPEND_UNAVAILABLE_HELP } from '../lib/apiKeySpend';
+import { countUnknownSpend, currentPeriodSpend, SPEND_UNAVAILABLE_HELP } from '../lib/apiKeySpend';
+import { useBalanceRefresh } from '../lib/balanceRefresh';
 import {
   DEFAULT_KEY_LIST_SORT,
   EMPTY_KEY_LIST_FILTERS,
@@ -106,7 +107,9 @@ export default function ApiKeys() {
   );
   const { data: result, loading, error: listError, refetch } = useApiList(listQuery, keys.list);
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
-  const items = result?.data || [];
+  const now = useBalanceRefresh(result, refetch);
+  // A native balance is only for the period that it was read in.
+  const items = (result?.data ?? []).map((row) => (result?.native_balances ? { ...row, spend: currentPeriodSpend(row, now, true) } : row));
   const pagination = result?.pagination;
   const { data: teamsResult } = useApi(() => teams.list({ limit: 500 }), []);
   const teamsList = useMemo<TeamOption[]>(
@@ -540,7 +543,7 @@ export default function ApiKeys() {
     ? assetAccessLoadErrorMessage((editItem ? editAssetAccessError : null) || activeAssetAccessError)
     : null;
 
-  const unknownSpendCount = listError ? 0 : countUnknownSpend(items);
+  const unknownSpendCount = listError ? 0 : countUnknownSpend(result?.data ?? []);
   const emptyMessage = listError
     ? 'The API keys did not load'
     : filtering
@@ -623,7 +626,7 @@ export default function ApiKeys() {
       {revocation && <KeyRevocationNotice key={revocation.invalidation_id} result={revocation} />}
       <div className="hidden md:block">
         <ContentCard>
-          <DataTable columns={columns} data={items} loading={loading} emptyMessage={emptyMessage} pagination={pagination} onPageChange={setPageOffset} sort={listSort} onSortChange={changeTableSort} />
+          <DataTable columns={columns} data={items} loading={loading && !result} emptyMessage={emptyMessage} pagination={pagination} onPageChange={setPageOffset} sort={listSort} onSortChange={changeTableSort} />
         </ContentCard>
       </div>
       <div className="md:hidden">

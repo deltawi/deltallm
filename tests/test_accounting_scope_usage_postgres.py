@@ -91,13 +91,13 @@ async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
         "WHERE api_key='key:'||$1 GROUP BY 1,2,3,4,5,6,7,8",
         tag,
     )
-    # Every fifth fact is also in the legacy log. Its time there has no time zone,
-    # and can differ by the largest offset.
+    # Every fifth fact is also in the legacy log. Without a start time, each projector
+    # uses a different time. Thus the two times can differ by days.
     await db.execute_raw(
         "INSERT INTO deltallm_spendlog_events(id,request_id,call_type,api_key,user_id,team_id,"
         "organization_id,model,spend,start_time,end_time) "
         "SELECT event_id,request_id,call_type,api_key,user_id,team_id,organization_id,model,spend,"
-        "(start_time AT TIME ZONE 'UTC')+(accounting_sequence%3-1)*interval '15:59:59',"
+        "(start_time AT TIME ZONE 'UTC')+(accounting_sequence%3-1)*interval '2 days',"
         "end_time AT TIME ZONE 'UTC' FROM deltallm_accounting_usage_facts_v2 "
         "WHERE $2 AND api_key='key:'||$1 AND split_part(event_id,':',2)::integer%5=0 "
         "UNION ALL SELECT 'old:'||$1||i,'r','completion','key:'||$1,'user:'||$1,'team:'||$1,"
@@ -219,24 +219,17 @@ _COMPATIBILITY = AccountingProjectionWorker.PROJECTION_NAME
     [
         pytest.param([], id="native-only"),
         # The facts are from a later generation than the copies.
-        pytest.param([(_COMPATIBILITY, _GENERATION - 1)], id="old-generation"),
-        pytest.param(
-            [(_COMPATIBILITY, _GENERATION), (READ_MODEL_PROJECTION, _GENERATION)],
-            id="same-generation",
-        ),
+        pytest.param([_COMPATIBILITY], id="old-generation"),
     ],
 )
-async def test_native_usage_does_not_increase_the_read_for_copied_charges(
-    accounting_db, checkpoints
-):
+async def test_native_generation_reads_no_copied_charges(accounting_db, checkpoints):
     clients, _ = accounting_db
     db = clients[0]
     tag = uuid4().hex
     try:
         await _seed_usage(db, tag, copied=False)
-        for projection, generation in checkpoints:
-            # The newest facts are less than one day after the last copy.
-            await _checkpoint(db, projection, generation, "2026-03-11T12:00:00+00:00")
+        for projection in checkpoints:
+            await _checkpoint(db, projection, _GENERATION - 1)
         totals, read = await _rows_read(
             db, lambda tx: _usage(tx, "api_key", [f"key:{tag}"], [(None, None)], [True])
         )
@@ -246,10 +239,44 @@ async def test_native_usage_does_not_increase_the_read_for_copied_charges(
             "WHERE api_key='key:'||$1 AND bucket_kind='month'",
             tag,
         )
-        # One index entry and one table row for each month rollup. A generation with
-        # both checkpoints also needs the first fact, but no other fact or legacy row.
-        first_fact = len(checkpoints) == 2
-        assert read == 2 * (rollups[0]["count"] + first_fact)
+        # One index entry and one table row for each month rollup, and no facts.
+        assert read == 2 * rollups[0]["count"]
+    finally:
+        await _remove_usage(db, tag)
+
+
+@pytest.mark.parametrize("scope", list(_COLUMNS))
+@pytest.mark.parametrize(
+    ("facts", "copied_generation", "lookups"),
+    [
+        pytest.param(540, _GENERATION, 33, id="native-traffic-after-the-copies"),
+        pytest.param(3, _GENERATION, 3, id="long-legacy-history"),
+        pytest.param(3, _GENERATION - 1, 0, id="long-legacy-history-later-generation"),
+    ],
+)
+async def test_copied_charges_are_read_from_the_smaller_set(
+    accounting_db, scope, facts, copied_generation, lookups
+):
+    clients, _ = accounting_db
+    db = clients[0]
+    tag = uuid4().hex
+    identity = f"{scope.replace('api_key', 'key').replace('organization', 'org')}:{tag}"
+    counter = (
+        "SELECT sum(pg_stat_get_xact_numscans(oid))::integer AS lookups FROM pg_class "
+        "WHERE relname IN ('deltallm_accounting_usage_facts_v2_pkey',"
+        "'deltallm_spendlog_events_pkey')"
+    )
+    try:
+        # The scope has 33 legacy rows, and none of them is a copy.
+        await _seed_usage(db, tag, facts=facts, copied=False)
+        for projection in (_COMPATIBILITY, READ_MODEL_PROJECTION):
+            await _checkpoint(db, projection, copied_generation)
+        async with db.tx() as tx:
+            before = (await tx.query_raw(counter))[0]["lookups"]
+            totals = await _usage(tx, scope, [identity], [(None, None)], [True])
+            after = (await tx.query_raw(counter))[0]["lookups"]
+        assert totals == {identity: Decimal(facts * (facts + 1) // 2) / 1_000_000}
+        assert after - before == lookups
     finally:
         await _remove_usage(db, tag)
 
@@ -349,7 +376,7 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
     db = clients[0]
     item = await owners(db, generation, None)
     stuck, team = item.attribution.api_key, item.attribution.team_id
-    healthy = "healthy-" + uuid4().hex
+    healthy, zero = "healthy-" + uuid4().hex, "zero-" + uuid4().hex
     state = SimpleNamespace(
         prisma_manager=SimpleNamespace(client=db),
         accounting_budget_reads=AccountingBudgetReadRepository(db),
@@ -382,8 +409,9 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
     try:
         await db.execute_raw(
             "INSERT INTO deltallm_verificationtoken(id,token,team_id,max_budget,updated_at) "
-            "VALUES ($1,$1,$2,5,NOW())",
+            "VALUES ($1,$1,$3,5,NOW()),($2,$2,$3,0,NOW())",
             healthy,
+            zero,
             team,
         )
         await db.execute_raw(
@@ -391,7 +419,7 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
             "budget_reset_at=NOW()+INTERVAL '30 minutes' WHERE token=$1",
             stuck,
         )
-        assert await spend() == {stuck: 0.0, healthy: 0.0}
+        assert await spend() == {stuck: 0.0, healthy: 0.0, zero: 0.0}
         await expire_policy(db, generation, "api_key", stuck, roll=False)
         # A reservation that never settles stops the renewal of its window.
         await db.execute_raw(
@@ -406,11 +434,12 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
         await db.execute_raw(
             "UPDATE deltallm_verificationtoken SET spend=10,spend_exact=10 WHERE token=$1", stuck
         )
-        assert await spend() == {stuck: None, healthy: 0.0}
-        assert await spend(status="budget_exhausted") == {}
-        for direction in ("asc", "desc"):
+        assert await spend() == {stuck: None, healthy: 0.0, zero: 0.0}
+        # The zero budget is known and used up. The unknown balance sorts last.
+        assert await spend(status="budget_exhausted") == {zero: 0.0}
+        for direction, known in (("asc", [healthy, zero]), ("desc", [zero, healthy])):
             listed = await spend(sort_by="budget_used", sort_direction=direction)
-            assert list(listed) == [healthy, stuck]
+            assert list(listed) == [*known, stuck]
         await db.execute_raw(
             "UPDATE deltallm_accounting_budget_windows SET reserved_exact=0 "
             "WHERE generation=$1 AND scope_id=$2",
@@ -418,7 +447,9 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
             stuck,
         )
         assert await worker.run_once(expires_at=deadline()) == 1
-        assert await spend() == {stuck: 0.0, healthy: 0.0}
+        assert await spend() == {stuck: 0.0, healthy: 0.0, zero: 0.0}
     finally:
-        await db.execute_raw("DELETE FROM deltallm_verificationtoken WHERE token=$1", healthy)
+        await db.execute_raw(
+            "DELETE FROM deltallm_verificationtoken WHERE token IN ($1,$2)", healthy, zero
+        )
         await cleanup(db, item)

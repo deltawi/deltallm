@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { currentPeriodSpend, nextBalanceRead, periodSpendTotal } from '../src/lib/apiKeySpend';
+
+test('spend of an ended period shows as zero until the gateway resets it', () => {
+  const now = Date.parse('2026-10-17T12:00:00Z');
+  assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-18T00:00:00+00:00' }, now), 4.5);
+  assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-17T00:00:00+00:00' }, now), 0);
+  assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: null, budget_reset_at: null }, now), 4.5);
+  assert.equal(currentPeriodSpend({ spend: null, budget_duration: '1d', budget_reset_at: null }, now), null);
+
+  const known = { spend: 4.5, budget_duration: null, budget_reset_at: null };
+  const unknown = { ...known, spend: null };
+  assert.deepEqual(periodSpendTotal([known, known], now), { spend: 9, unknown: 0 });
+  assert.deepEqual(periodSpendTotal([known, unknown], now), { spend: 4.5, unknown: 1 });
+  assert.deepEqual(periodSpendTotal([unknown, unknown], now), { spend: null, unknown: 2 });
+  assert.deepEqual(periodSpendTotal([], now), { spend: 0, unknown: 0 });
+});
+
+test('a native balance is unknown after its period ends', () => {
+  const now = Date.parse('2026-10-18T00:00:00.001Z');
+  const ended = { spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-18T00:00:00+00:00' };
+  const current = { ...ended, budget_reset_at: '2026-10-19T00:00:00+00:00' };
+  assert.equal(currentPeriodSpend(current, now, true), 4.5);
+  assert.equal(currentPeriodSpend(ended, now, true), null);
+  assert.deepEqual(periodSpendTotal([ended], now, true), { spend: null, unknown: 1 });
+});
+
+test('the next balance read follows the first period that ends', () => {
+  const now = Date.parse('2026-10-17T23:59:00Z');
+  const daily = { spend: 1, budget_duration: '1d', budget_reset_at: '2026-10-18T00:00:00+00:00' };
+  const monthly = { spend: 1, budget_duration: '1mo', budget_reset_at: '2026-12-17T00:00:00+00:00' };
+  const ended = { ...daily, budget_reset_at: '2026-10-17T00:00:00+00:00' };
+  assert.equal(nextBalanceRead([monthly, daily], now, true), 61_000);
+  // A period that ended needs a new native balance. An old counter changes only with a request.
+  assert.equal(nextBalanceRead([ended, daily], now, true), 30_000);
+  assert.equal(nextBalanceRead([ended, daily], now, false), 61_000);
+  assert.equal(nextBalanceRead([ended], now, false), null);
+  assert.equal(nextBalanceRead([monthly], now, true), 60 * 86_400_000 + 61_000);
+  assert.equal(nextBalanceRead([{ spend: null, budget_duration: '1d', budget_reset_at: null }], now, true), null);
+  assert.equal(nextBalanceRead([], now, true), null);
+});

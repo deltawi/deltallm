@@ -95,11 +95,13 @@ Search by key name or hash. The filters under the search box narrow the list:
 
 Filters combine. **Clear filters** resets them. Search and filters work in the **All Keys** and **My Keys** views.
 
-Use **Sort by** to order the list by Created, Name, Last used, Expires, or Budget used, and the arrow button next to it to reverse the order. You can also select the **Name**, **Last used**, and **Budget** column headers. Keys without a value (never used, no expiry, no budget) are always listed last. **Budget used** is the key spend divided by its max budget for the current budget period.
+Use **Sort by** to order the list by Created, Name, Last used, Expires, or Budget used, and the arrow button next to it to reverse the order. You can also select the **Name**, **Last used**, and **Budget** column headers. Keys without a value (never used, no expiry, no budget) are always listed last. **Budget used** is the key spend divided by its max budget for the current budget period. A key with a $0 budget counts as fully used.
 
 ## Unavailable spend
 
 The **Budget** column shows **Unavailable** when the gateway cannot read the spend of a key. The spend is then unknown. It is not zero. The other keys and all key actions stay available. A message above the list shows how many keys have no spend value. Select **Retry** to read them again. If the value does not come back after some minutes, an operator can find the reason in the API log. See [Unavailable balances](../deployment/accounting-v2.md#unavailable-balances).
+
+With native accounting, a spend is only for its budget period. When the period ends, an open page shows **Unavailable** for that key until it reads the spend of the new period. It does this automatically.
 
 If the full list does not load, the page shows the error and a **Retry** button. An empty list without an error means that no key matches the view.
 

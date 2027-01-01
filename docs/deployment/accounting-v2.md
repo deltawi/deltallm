@@ -115,13 +115,16 @@ as a spend reset. Policy edits can read retained financial history on the contro
 pool. If an edit times out, it rolls back; drain the affected scope and retry.
 Apply migration `20261007160000_accounting_budget_policy_history` before rollout.
 
-In native mode, organization, team, key, and user admin GET responses use native
-balances. Current finite budgets use committed window balances. Unlimited scopes
-use projected usage and retained legacy history for the current budget period.
-These values can lag until settlement or projection completes. A missing finite
-authority is unknown, not a zero-spend result. The key list returns that key with
-a `null` spend. The other admin GET responses return `503`. Mutation receipts remain
-independent from reporting; read the entity again for its current balance.
+In native mode, organization, team, and key admin GET responses, and the GET response
+for one user, use native balances. Current finite budgets use committed window balances.
+Unlimited scopes use projected usage and retained legacy history for the current budget
+period. These values can lag until settlement or projection completes. A missing finite
+authority is unknown, not a zero-spend result. The key list returns that key with a
+`null` spend. The organization, team, and single-user reads return `503`. The
+[admin API guide](../api/admin.md#api-keys) lists these reads. `GET /ui/api/principals`
+does not use native balances. The `spend` of its linked runtime user is the retained
+legacy counter. Mutation receipts remain independent from reporting; read the entity
+again for its current balance.
 
 ### Unavailable balances
 
