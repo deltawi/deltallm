@@ -35,6 +35,8 @@ class BalanceUnavailableReason(StrEnum):
     DATABASE = "database_unavailable"
     WINDOW_MISSING = "budget_window_missing"
     INVALID = "invalid_balance"
+    # The request stopped before it read this scope.
+    NOT_READ = "not_read"
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,16 +182,12 @@ class AccountingBudgetReadRepository:
         rows = await self._query(
             # The function reads rollups, so the cost does not increase with each request.
             "SELECT scope_id,spend::text AS spend FROM deltallm_accounting_scope_usage("
-            "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],$4::boolean[])",
+            "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],"
+            "array_replace($4::text[],'',NULL)::timestamptz[],$5::boolean[])",
             scope.value,
             list(pending),
-            # Prisma types a list of only nulls as integers, and keeps that type
-            # for the prepared statement. A later page with a date then fails on
-            # the same connection. Thus an open start is an empty string.
-            [
-                period.starts_at.isoformat() if period.starts_at else ""
-                for period in pending.values()
-            ],
+            [_open_or_iso(period.starts_at) for period in pending.values()],
+            [_open_or_iso(period.ends_at) for period in pending.values()],
             [period.legacy_current for period in pending.values()],
             expires_at=expires_at,
         )
@@ -219,6 +217,16 @@ def _by_scope(
     if len(result) != len(rows) or not result.keys() <= set(expected):
         raise BudgetStateUnavailable()
     return result
+
+
+def _open_or_iso(value: datetime | None) -> str:
+    """Send an open limit as an empty string, not as a null.
+
+    Prisma types a list of only nulls as integers, and keeps that type for the
+    prepared statement. A later page with a date then fails on the same connection.
+    """
+
+    return value.isoformat() if value is not None else ""
 
 
 def _money(value: object) -> Decimal:

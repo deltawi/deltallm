@@ -46,13 +46,15 @@ async def apply_accounting_balances(
     identity = _IDENTITIES[scope]
     ids = list(dict.fromkeys(str(row[identity]) for row in rows))
     balances: dict[str, AccountingBudgetBalance] = {}
-    unavailable = dict.fromkeys(ids, BalanceUnavailableReason.DATABASE)
+    unavailable = dict.fromkeys(ids, BalanceUnavailableReason.NOT_READ)
     try:
         async with asyncio.timeout(2.5):
             # Legacy organization/team listings are not paged. Each read is
             # bounded, and the complete response still has one time budget.
             for offset in range(0, len(ids), 500):
-                page = await repository.read_page(scope, ids[offset : offset + 500])
+                page_ids = ids[offset : offset + 500]
+                unavailable.update(dict.fromkeys(page_ids, BalanceUnavailableReason.DATABASE))
+                page = await repository.read_page(scope, page_ids)
                 balances.update(page.balances)
                 unavailable.update(page.unavailable)
                 for scope_id in page.balances:

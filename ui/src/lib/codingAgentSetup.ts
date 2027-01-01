@@ -175,6 +175,13 @@ export function agentSetup(input: SetupInput): AgentSetup {
   }
 }
 
+/** Sum of the known spend. It is null when every key has an unknown spend, and partial when `unknown` is not 0. */
+export function periodSpendTotal(rows: Pick<ApiKey, 'spend' | 'budget_duration' | 'budget_reset_at'>[], now = Date.now()): { spend: number | null; unknown: number } {
+  const known = rows.map((row) => currentPeriodSpend(row, now)).filter((spend) => spend != null);
+  const unknown = rows.length - known.length;
+  return { spend: unknown > 0 && known.length === 0 ? null : known.reduce((sum, spend) => sum + spend, 0), unknown };
+}
+
 /** Spend in the current budget period, or null when it is unknown. A period that ended resets on the next request. */
 export function currentPeriodSpend(key: Pick<ApiKey, 'spend' | 'budget_duration' | 'budget_reset_at'>, now = Date.now()): number | null {
   if (key.spend == null) return null;

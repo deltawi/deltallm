@@ -3,6 +3,7 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -49,7 +50,13 @@ async def test_unlimited_scope_reads_one_batch_of_facts_and_retained_legacy_bala
     values = await AccountingBudgetReadRepository(db).balances(scope, ["scope"])
     assert values["scope"].spend == Decimal("2.7")
     assert db.query_raw.await_count == 2
-    assert db.query_raw.await_args_list[1].args[1:] == (scope.value, ["scope"], [""], [True])
+    assert db.query_raw.await_args_list[1].args[1:] == (
+        scope.value,
+        ["scope"],
+        [""],
+        [""],
+        [True],
+    )
 
 
 async def test_projected_charges_are_excluded_only_when_legacy_period_is_current():
@@ -78,8 +85,9 @@ async def test_projected_charges_are_excluded_only_when_legacy_period_is_current
     )
     assert values["current"].spend == Decimal("2.7")
     assert values["expired"].spend == Decimal("0.6")
-    query, scope, identities, starts, current = db.query_raw.await_args_list[1].args
-    assert identities == ["current", "expired"] and len(starts) == 2
+    query, scope, identities, starts, ends, current = db.query_raw.await_args_list[1].args
+    assert identities == ["current", "expired"]
+    assert all(start < end for start, end in zip(starts, ends, strict=True))
     assert scope == "organization" and current == [True, False]
     # test_accounting_scope_usage_postgres.py proves the exclusion in the function.
     assert "deltallm_accounting_scope_usage(" in query
@@ -168,13 +176,15 @@ async def test_one_unknown_balance_keeps_the_other_balances():
         entity(scope_id="capped", committed="0.6", max_budget=10),
         entity(scope_id="stuck", max_budget=10),
         entity(scope_id="corrupt", legacy_spend="-1"),
+        # isdigit() accepts this text, but int() does not.
+        entity(scope_id="malformed", budget_duration="\u00b2d", budget_reset_at=datetime.now(UTC)),
         entity(scope_id="unlimited"),
     ]
     db = SimpleNamespace(
         query_raw=AsyncMock(side_effect=[rows, [{"scope_id": "unlimited", "spend": "0.6"}]])
     )
     page = await AccountingBudgetReadRepository(db).read_page(
-        AccountingScope.API_KEY, ["capped", "stuck", "corrupt", "unlimited", "deleted"]
+        AccountingScope.API_KEY, ["capped", "stuck", "corrupt", "malformed", "unlimited", "deleted"]
     )
     assert {key: value.spend for key, value in page.balances.items()} == {
         "capped": Decimal("0.6"),
@@ -183,6 +193,7 @@ async def test_one_unknown_balance_keeps_the_other_balances():
     assert page.unavailable == {
         "stuck": BalanceUnavailableReason.WINDOW_MISSING,
         "corrupt": BalanceUnavailableReason.INVALID,
+        "malformed": BalanceUnavailableReason.INVALID,
         "deleted": BalanceUnavailableReason.INVALID,
     }
 
@@ -232,6 +243,22 @@ async def test_list_shows_unknown_balance_as_null_and_logs_only_the_reason(caplo
     assert "secret-hash" not in caplog.text
 
 
+async def test_log_does_not_blame_the_database_for_scopes_that_were_not_read(caplog):
+    app = FastAPI()
+    teams = [{"team_id": f"team-{index}", "spend": 0.0} for index in range(501)]
+    first_page = [entity(scope_id="team-0", max_budget=10)] + [
+        entity(scope_id=f"team-{index}", committed="0.6", max_budget=10) for index in range(1, 500)
+    ]
+    db = SimpleNamespace(query_raw=AsyncMock(return_value=first_page))
+    app.state.accounting_budget_reads = AccountingBudgetReadRepository(db)
+    with pytest.raises(HTTPException):
+        await apply_accounting_balances(
+            Request({"type": "http", "app": app}), teams, AccountingScope.TEAM
+        )
+    assert db.query_raw.await_count == 1
+    assert "requested=501 budget_window_missing=1 not_read=1" in caplog.text
+
+
 async def test_list_stays_visible_when_the_balance_read_fails():
     app = FastAPI()
     db = SimpleNamespace(query_raw=AsyncMock(side_effect=TimeoutError()))
@@ -265,3 +292,16 @@ async def test_cancelled_balance_read_propagates_cancellation():
     db = SimpleNamespace(query_raw=AsyncMock(side_effect=asyncio.CancelledError))
     with pytest.raises(asyncio.CancelledError):
         await AccountingBudgetReadRepository(db).balances(AccountingScope.ORGANIZATION, ["scope"])
+
+
+def test_rollup_index_builds_do_not_block_the_reporting_worker():
+    """A concurrent build cannot share its migration with another statement."""
+
+    migrations = Path(__file__).resolve().parents[1] / "prisma" / "migrations"
+    builds = sorted(migrations.glob("*_accounting_usage_rollup_*_index/migration.sql"))
+    assert len(builds) == 2
+    for path in builds:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        sql = " ".join(line for line in lines if not line.startswith("--")).strip()
+        assert sql.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+        assert sql.count(";") == 1 and sql.endswith(";")

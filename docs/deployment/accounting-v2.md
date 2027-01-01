@@ -138,12 +138,45 @@ The line gives the number of affected scopes for each reason. It contains no ide
 | `budget_window_missing` | A scope with a `max_budget` has no current budget window. A window with reserved money does not renew until its reservations settle. | Requests for that scope can also be refused. Find and resolve the operations that did not settle. Do not force counters to zero. |
 | `database_unavailable` | The read failed, was refused, or passed its two-second limit. | Find the last `Accounting database call failed: operation=budget_read` line of the same pod. Its `reason` and `sqlstate` give the cause. Equal failures write this line only once in an interval. |
 | `invalid_balance` | The scope does not exist now, or its stored budget policy or amount is not valid. | Read the scope again. If the reason stays, save its budget again. |
+| `not_read` | The request stopped before it read this scope, because of an earlier failure. | Find the other reasons in the same line. |
 
-Migration `20270101210000_accounting_scope_usage_totals` makes the totals of busy
-unlimited scopes fast. Apply it before the application rollout. It adds two indexes
-to the usage rollups and one read function. The index build blocks rollup writes,
-not inference, and the reporting worker tries its page again. An older application
-version continues to operate with this migration.
+### Usage total migrations
+
+These migrations make the totals of busy unlimited scopes fast. Apply them before the
+application rollout. An older application version continues to operate with them.
+
+| Migration | Change |
+| --- | --- |
+| `20270101210000_accounting_usage_rollup_key_index` | Concurrent index build on the usage rollups |
+| `20270101210100_accounting_usage_rollup_user_index` | Concurrent index build on the usage rollups |
+| `20270101210200_accounting_scope_usage_totals` | One read function |
+
+The concurrent builds do not block the reporting worker or inference. A build waits
+for the database transactions that are older than it. Thus a long open transaction can
+use the time limit of the migration job. PostgreSQL then keeps an index that is not
+valid, and Prisma records a failed migration. To recover:
+
+1. Let the long transaction finish, or stop it.
+2. Remove the index that is not valid:
+
+   ```sql
+   SELECT indexrelid::regclass AS index_name FROM pg_index
+   WHERE indrelid = 'deltallm_accounting_usage_rollups_v2'::regclass AND NOT indisvalid;
+
+   DROP INDEX CONCURRENTLY IF EXISTS "deltallm_usage_rollups_v2_key_bucket_idx";
+   ```
+
+   Use `deltallm_usage_rollups_v2_user_bucket_idx` for the second migration.
+3. Mark only the failed migration as rolled back, then deploy again:
+
+   ```bash
+   uv run prisma migrate resolve --rolled-back 20270101210000_accounting_usage_rollup_key_index \
+     --schema prisma/schema.prisma
+   uv run prisma migrate deploy --schema prisma/schema.prisma
+   ```
+
+Do not deploy again before step 2. The build has an `IF NOT EXISTS` condition, and it
+would keep the index that is not valid.
 
 When `budget_notifications_enabled` is true, the existing notification worker
 checks accounting thresholds in pages of 32 organizations. Enable the existing

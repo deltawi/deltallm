@@ -503,7 +503,14 @@ Secret settings such as `master_key`, `salt_key`, `database_url`, `redis_url` an
 
 `GET /ui/api/keys` and `PUT /ui/api/keys/{token_hash}` return `last_used_at` for each key. The value is an ISO 8601 UTC time, or `null` when no use is recorded. The gateway writes this value in batches about once per minute, so the value can be up to one minute old.
 
-With [accounting v2](../deployment/accounting-v2.md), `spend` and `budget_reset_at` in `GET /ui/api/keys` are `null` when the gateway cannot read the balance of a key. The list still returns the key and all other keys. A `null` spend is unknown. It is not zero. The organization, team and user lists do not return partial balances. They return `503` with `Budget balances are temporarily unavailable`.
+With native accounting (`accounting_execution_mode: local_journal`), `spend` and `budget_reset_at` in `GET /ui/api/keys` are `null` when the gateway cannot read the balance of a key. The list still returns the key and all other keys. A `null` spend is unknown. It is not zero. The `budget_exhausted` status filter does not return a key with a missing budget window, and the `budget_used` sort puts it last. See [Unavailable balances](../deployment/accounting-v2.md#unavailable-balances).
+
+These reads do not return partial balances. They return `503` with `Budget balances are temporarily unavailable` when one balance is unknown:
+
+- `GET /ui/api/organizations`, `GET /ui/api/organizations/{organization_id}` and `GET /ui/api/organizations/{organization_id}/teams`
+- `GET /ui/api/teams` and `GET /ui/api/teams/{team_id}`
+- `GET /ui/api/users/{user_id}`
+- `GET /v1/key`
 
 `POST /ui/api/keys` also accepts optional `key` to keep an existing application
 credential. Omit it or send `null` to generate a random secret. A supplied value

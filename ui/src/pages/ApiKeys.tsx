@@ -66,9 +66,9 @@ function maskKey(token: string) {
 }
 
 function BudgetBar({ spend, max_budget }: { spend: number | null; max_budget: number | null }) {
-  if (!max_budget) return <span className="text-gray-400 text-xs">No limit</span>;
-  if (spend == null) return <span className="text-xs text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable <span className="text-gray-400">/ ${max_budget}</span></span>;
-  const pct = Math.min(100, (spend / max_budget) * 100);
+  if (spend == null) return <span className="text-xs text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable <span className="text-gray-400">/ {max_budget == null ? 'No limit' : `$${max_budget}`}</span></span>;
+  if (max_budget == null) return <span className="text-gray-400 text-xs">No limit</span>;
+  const pct = max_budget > 0 ? Math.min(100, (spend / max_budget) * 100) : 100;
   return (
     <div className="w-24">
       <div className="flex justify-between text-xs mb-0.5">
@@ -541,6 +541,7 @@ export default function ApiKeys() {
     ? assetAccessLoadErrorMessage((editItem ? editAssetAccessError : null) || activeAssetAccessError)
     : null;
 
+  const unknownSpendCount = listError ? 0 : (result?.data ?? []).filter((row) => row.spend == null).length;
   const emptyMessage = listError
     ? 'The API keys did not load'
     : filtering
@@ -572,12 +573,18 @@ export default function ApiKeys() {
           <Plus className="h-4 w-4" /> {myKeysMode && !isAdmin ? 'Create Personal Key' : 'Create Key'}
         </Button>
       ) : null}
-      notice={pageError || listError ? (
+      notice={pageError || listError || unknownSpendCount > 0 ? (
         <div className="space-y-3">
           {pageError ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
           {listError ? (
             <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
               <span>Could not load the API keys. {getErrorMessage(listError, '')}</span>
+              <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
+            </div>
+          ) : null}
+          {unknownSpendCount > 0 ? (
+            <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+              <span>The gateway cannot read the spend of {unknownSpendCount} {unknownSpendCount === 1 ? 'key' : 'keys'} on this page now.</span>
               <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
             </div>
           ) : null}

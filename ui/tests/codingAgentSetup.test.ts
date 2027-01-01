@@ -9,6 +9,7 @@ import {
   codingAgentKeyName,
   connectionState,
   currentPeriodSpend,
+  periodSpendTotal,
   defaultAgentModels,
   defaultSmallModel,
   expiryFromDays,
@@ -82,6 +83,13 @@ test('spend of an ended period shows as zero until the gateway resets it', () =>
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-17T00:00:00+00:00' }, now), 0);
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: null, budget_reset_at: null }, now), 4.5);
   assert.equal(currentPeriodSpend({ spend: null, budget_duration: '1d', budget_reset_at: null }, now), null);
+
+  const known = { spend: 4.5, budget_duration: null, budget_reset_at: null };
+  const unknown = { ...known, spend: null };
+  assert.deepEqual(periodSpendTotal([known, known], now), { spend: 9, unknown: 0 });
+  assert.deepEqual(periodSpendTotal([known, unknown], now), { spend: 4.5, unknown: 1 });
+  assert.deepEqual(periodSpendTotal([unknown, unknown], now), { spend: null, unknown: 2 });
+  assert.deepEqual(periodSpendTotal([], now), { spend: 0, unknown: 0 });
 });
 
 test('expiry choices respect the team policy', () => {

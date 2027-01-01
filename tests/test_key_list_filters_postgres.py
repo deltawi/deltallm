@@ -123,7 +123,11 @@ async def test_key_list_filters_and_sorts(key_db, monkeypatch, native_accounting
     assert await names(sort_by="name", sort_direction="asc") == ["alpha", "Bravo", "charlie"]
     assert await names(sort_by="last_used", sort_direction="desc") == ["alpha", "Bravo", "charlie"]
     assert await names(sort_by="expires", sort_direction="asc") == ["charlie", "Bravo", "alpha"]
-    assert await names(sort_by="budget_used", sort_direction="desc") == ["Bravo", "alpha", "charlie"]
+    # These keys have no budget window. Their native balance is unknown, so the
+    # old counter must not sort or filter them.
+    assert await names(sort_by="budget_used", sort_direction="desc") == (
+        ["charlie", "Bravo", "alpha"] if native_accounting else ["Bravo", "alpha", "charlie"]
+    )
 
     assert await names(owner="person") == ["alpha"]
     assert await names(owner="service_account") == ["Bravo"]
@@ -133,7 +137,7 @@ async def test_key_list_filters_and_sorts(key_db, monkeypatch, native_accounting
     assert await names(status="active") == ["Bravo", "alpha"]
     assert await names(status="expired") == ["charlie"]
     assert await names(status="expiring") == ["Bravo"]
-    assert await names(status="budget_exhausted") == ["Bravo"]
+    assert await names(status="budget_exhausted") == ([] if native_accounting else ["Bravo"])
 
     assert await names(last_used="never") == ["charlie"]
     assert await names(last_used="active_7d") == ["alpha"]

@@ -99,7 +99,7 @@ Use **Sort by** to order the list by Created, Name, Last used, Expires, or Budge
 
 ## Unavailable spend
 
-The **Budget** column shows **Unavailable** when the gateway cannot read the spend of a key. The spend is then unknown. It is not zero. The other keys and all key actions stay available. If the value does not come back after some minutes, an operator can find the reason in the API log. See [Unavailable balances](../deployment/accounting-v2.md#unavailable-balances).
+The **Budget** column shows **Unavailable** when the gateway cannot read the spend of a key. The spend is then unknown. It is not zero. The other keys and all key actions stay available. A message above the list shows how many keys have no spend value. Select **Retry** to read them again. If the value does not come back after some minutes, an operator can find the reason in the API log. See [Unavailable balances](../deployment/accounting-v2.md#unavailable-balances).
 
 If the full list does not load, the page shows the error and a **Retry** button. An empty list without an error means that no key matches the view.
 

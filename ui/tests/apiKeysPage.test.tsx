@@ -9,8 +9,8 @@ import ApiKeys from '../src/pages/ApiKeys';
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
-const key = (name: string, spend: number | null) => ({
-  token: `hash-of-${name}`, key_name: name, team_id: 'team-1', team_alias: 'Search', spend, max_budget: 10,
+const key = (name: string, spend: number | null, maxBudget: number | null = 10) => ({
+  token: `hash-of-${name}`, key_name: name, team_id: 'team-1', team_alias: 'Search', spend, max_budget: maxBudget,
   rpm_limit: null, tpm_limit: null, rph_limit: null, rpd_limit: null, tpd_limit: null, expires: null,
 });
 
@@ -62,15 +62,32 @@ const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve
 const text = () => document.body.textContent ?? '';
 const page = (data: unknown[]) => json({ data, pagination: { total: data.length, limit: 10, offset: 0, has_more: false } });
 
+const retryButton = () => [...document.querySelectorAll('button')].find((item) => item.textContent?.trim() === 'Retry') as HTMLButtonElement;
+
 test('a key with an unknown spend stays in the list and never shows $0', async () => {
-  await withPage(() => page([key('broken', null), key('healthy', 4.5)]), async () => {
+  const keys = [key('capped', null), key('uncapped', null, null), key('zero-cap', null, 0), key('healthy', 4.5), key('healthy-uncapped', 4.5, null)];
+  await withPage(() => page(keys), async () => {
     const rows = [...document.querySelectorAll('tbody tr')].map((row) => row.textContent ?? '');
-    assert.equal(rows.length, 2);
-    assert.ok(rows[0].includes('broken') && rows[0].includes('Unavailable / $10'));
-    assert.ok(!rows[0].includes('$0.00'));
-    assert.ok(rows[1].includes('healthy') && rows[1].includes('$4.50'));
+    assert.equal(rows.length, 5);
+    assert.ok(rows[0].includes('capped') && rows[0].includes('Unavailable / $10'));
+    assert.ok(rows[1].includes('uncapped') && rows[1].includes('Unavailable / No limit'));
+    assert.ok(rows[2].includes('zero-cap') && rows[2].includes('Unavailable / $0'));
+    assert.ok(rows[3].includes('healthy') && rows[3].includes('$4.50'));
+    assert.ok(!rows[4].includes('Unavailable'));
     // The mobile list is a second renderer of the same rows.
-    assert.ok(!text().includes('$0.00'));
+    assert.equal(text().match(/Unavailable/g)?.length, 6);
+  });
+});
+
+test('the operator can read an unknown spend again without a page reload', async () => {
+  let spend: number | null = null;
+  await withPage(() => page([key('stuck', spend)]), async () => {
+    assert.ok(document.querySelector('[role="status"]')?.textContent?.includes('cannot read the spend of 1 key on this page'));
+    spend = 2.25;
+    await act(async () => retryButton().click());
+    await settle();
+    assert.ok(text().includes('$2.25') && !text().includes('Unavailable'));
+    assert.equal(retryButton(), undefined);
   });
 });
 
@@ -81,8 +98,7 @@ test('a failed list shows the error and a retry, not an empty list', async () =>
     assert.ok(alert?.textContent?.includes('Could not load the API keys. Budget balances are temporarily unavailable'));
     assert.ok(!text().includes('No API keys created yet'));
     fail = false;
-    const retry = [...document.querySelectorAll('button')].find((item) => item.textContent?.trim() === 'Retry') as HTMLButtonElement;
-    await act(async () => retry.click());
+    await act(async () => retryButton().click());
     await settle();
     assert.equal(document.querySelector('[role="alert"]'), null);
     assert.ok(text().includes('healthy'));

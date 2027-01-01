@@ -64,13 +64,13 @@ def budget_read_period(
     """Use the reset policy without writing a stale legacy counter."""
     if duration is None:
         return BudgetReadPeriod(None, None, True)
-    parsed = _parse_duration(duration)
-    if parsed is None or reset_at is None:
-        raise BudgetStateUnavailable()
-    amount, unit = parsed
-    anchor = _monthly_anchor_day(metadata) or reset_at.day
-    end = reset_at
     try:
+        parsed = _parse_duration(duration)
+        if parsed is None or reset_at is None:
+            raise BudgetStateUnavailable()
+        amount, unit = parsed
+        anchor = _monthly_anchor_day(metadata) or reset_at.day
+        end = reset_at
         if end <= now:
             end = _next_reset_after(
                 duration=duration, previous_reset_at=reset_at, now=now, monthly_anchor_day=anchor

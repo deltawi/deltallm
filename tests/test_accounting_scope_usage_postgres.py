@@ -12,6 +12,7 @@ from prisma.errors import RawQueryError
 from src.api.admin.auth_scope import AuthScope
 from src.api.admin.endpoints import keys as keys_endpoints
 from src.billing.accounting.accounting_protocol import AccountingScope
+from src.billing.accounting.reporting.accounting_projection import AccountingProjectionWorker
 from src.db.accounting.accounting_budget_reads import AccountingBudgetReadRepository
 from tests.test_accounting_budget_period_postgres import cleanup, expire_policy
 from tests.test_accounting_budget_policy_history_postgres import owners
@@ -30,31 +31,42 @@ _COLUMNS = {
 }
 
 
-async def _usage(db, scope, ids, starts, current):
+# No test protocol uses this generation.
+_GENERATION = 900_001
+
+
+async def _usage(db, scope, ids, periods, current):
     rows = await db.query_raw(
         "SELECT scope_id,spend::text AS spend FROM deltallm_accounting_scope_usage("
-        "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],$4::boolean[])",
+        "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],"
+        "array_replace($4::text[],'',NULL)::timestamptz[],$5::boolean[])",
         scope,
         ids,
-        [start or "" for start in starts],
+        [start or "" for start, _ in periods],
+        [end or "" for _, end in periods],
         current,
     )
     return {row["scope_id"]: Decimal(row["spend"]) for row in rows}
 
 
-async def _seed_usage(db, tag):
-    """Add facts for 70 days, their rollups, and legacy rows for some of them."""
+async def _seed_usage(db, tag, *, copied=True):
+    """Add facts for 70 days, their rollups, and legacy rows for some of them.
+
+    ``copied`` adds the checkpoint that the compatibility projector needs before
+    it can copy a charge to the legacy log.
+    """
 
     await db.execute_raw(
         "INSERT INTO deltallm_accounting_usage_facts_v2(event_id,accounting_sequence,"
         "protocol_generation,source_sha256,operation_id,request_id,call_type,api_key,user_id,"
         "team_id,organization_id,model,spend,spend_exact,start_time,end_time,source_occurred_at) "
         "SELECT $1||':'||i,(SELECT COALESCE(max(accounting_sequence),0) "
-        "FROM deltallm_accounting_usage_facts_v2)+i,1,sha256(i::text::bytea),$1||i,$1||i,"
+        "FROM deltallm_accounting_usage_facts_v2)+i,$2::bigint,sha256(i::text::bytea),$1||i,$1||i,"
         "'completion','key:'||$1,'user:'||$1,'team:'||$1,'org:'||$1,'model-'||(i%3),i*0.000001,"
         "i*0.000001,at,at,at FROM (SELECT i,TIMESTAMPTZ '2026-03-11 17:20:00+00'"
         "-i*interval '3 hours 7 minutes' AS at FROM generate_series(1,540) i) source",
         tag,
+        _GENERATION,
     )
     await db.execute_raw(
         "INSERT INTO deltallm_accounting_usage_rollups_v2(bucket_kind,bucket_start,organization_id,"
@@ -65,22 +77,34 @@ async def _seed_usage(db, tag):
         "WHERE api_key='key:'||$1 GROUP BY 1,2,3,4,5,6,7,8",
         tag,
     )
-    # Every fifth fact is also in the legacy log. The other rows have no fact.
+    # Every fifth fact is also in the legacy log. Its time there can differ by
+    # days. The other rows have no fact.
     await db.execute_raw(
         "INSERT INTO deltallm_spendlog_events(id,request_id,call_type,api_key,user_id,team_id,"
         "organization_id,model,spend,start_time,end_time) "
         "SELECT event_id,request_id,call_type,api_key,user_id,team_id,organization_id,model,spend,"
-        "start_time AT TIME ZONE 'UTC',end_time AT TIME ZONE 'UTC' "
-        "FROM deltallm_accounting_usage_facts_v2 "
+        "(start_time AT TIME ZONE 'UTC')-(accounting_sequence%3)*interval '2 days',"
+        "end_time AT TIME ZONE 'UTC' FROM deltallm_accounting_usage_facts_v2 "
         "WHERE api_key='key:'||$1 AND split_part(event_id,':',2)::integer%5=0 "
         "UNION ALL SELECT 'old:'||$1||i,'r','completion','key:'||$1,'user:'||$1,'team:'||$1,"
         "'org:'||$1,'m',3,TIMESTAMP '2026-03-01'-i*interval '9 days',TIMESTAMP '2026-03-01' "
         "FROM generate_series(0,40) i",
         tag,
     )
+    if copied:
+        await db.execute_raw(
+            "INSERT INTO deltallm_accounting_projection_checkpoints("
+            "projection_name,protocol_name,generation,accounting_partition) "
+            "VALUES ($1,'primary',$2,0)",
+            AccountingProjectionWorker.PROJECTION_NAME,
+            _GENERATION,
+        )
 
 
 async def _remove_usage(db, tag):
+    await db.execute_raw(
+        "DELETE FROM deltallm_accounting_projection_checkpoints WHERE generation=$1", _GENERATION
+    )
     for table in (
         "deltallm_accounting_usage_facts_v2",
         "deltallm_accounting_usage_rollups_v2",
@@ -95,35 +119,105 @@ async def test_rollup_total_equals_the_sum_of_every_fact(accounting_db, scope):
     db = clients[0]
     tag = uuid4().hex
     identity = f"{scope.replace('api_key', 'key').replace('organization', 'org')}:{tag}"
-    starts = [
-        None,
-        "2026-02-03T00:00:00+00:00",  # a UTC day boundary has no partial day
-        "2026-02-03T13:45:10.000001+00:00",
-        "2026-02-03T01:30:00+03:00",  # the previous UTC day
-        "2026-03-11T09:00:00+00:00",  # a period that started today
-        "2027-01-01T00:00:00+00:00",
+    periods = [
+        (None, None),
+        ("2026-02-03T00:00:00+00:00", "2026-02-10T00:00:00+00:00"),  # no partial day
+        ("2026-02-03T13:45:10.000001+00:00", "2026-02-20T13:45:10.000001+00:00"),
+        ("2026-02-03T01:30:00+03:00", "2026-03-03T01:30:00+03:00"),  # the previous UTC day
+        ("2026-02-03T09:00:00+00:00", "2026-02-03T21:00:00+00:00"),  # inside one day
+        ("2026-02-03T14:00:00+00:00", "2026-02-04T00:00:00+00:00"),  # ends at midnight
+        ("2026-02-03T22:00:00+00:00", "2026-02-04T08:00:00+00:00"),  # no complete day
+        ("2026-02-25T16:44:00+00:00", "2026-02-26T17:40:00+00:00"),  # a fact at each limit
+        ("2026-03-11T09:00:00+00:00", "2026-03-12T09:00:00+00:00"),  # contains the last fact
+        ("2027-01-01T00:00:00+00:00", "2027-02-01T00:00:00+00:00"),  # no facts
     ]
     try:
         await _seed_usage(db, tag)
-        for start in starts:
+        for start, end in periods:
             for current in (True, False):
                 expected = await db.query_raw(
                     "SELECT COALESCE(sum(spend_exact),0)::text AS spend "
                     f"FROM deltallm_accounting_usage_facts_v2 f WHERE {_COLUMNS[scope]}=$1 "
                     "AND ($2::text IS NULL OR start_time>=$2::text::timestamptz) "
-                    "AND (NOT $3 OR NOT EXISTS (SELECT 1 FROM deltallm_spendlog_events legacy "
+                    "AND ($3::text IS NULL OR start_time<$3::text::timestamptz) "
+                    "AND (NOT $4 OR NOT EXISTS (SELECT 1 FROM deltallm_spendlog_events legacy "
                     "WHERE legacy.id=f.event_id))",
                     identity,
                     start,
+                    end,
                     current,
                 )
                 actual = await _usage(
-                    db, scope, [identity, "no-usage:" + tag], [start, start], [current, current]
+                    db, scope, [identity, "no-usage:" + tag], [(start, end)] * 2, [current] * 2
                 )
                 assert actual == {
                     identity: Decimal(expected[0]["spend"]),
                     "no-usage:" + tag: Decimal(0),
-                }, (start, current)
+                }, (start, end, current)
+    finally:
+        await _remove_usage(db, tag)
+
+
+async def _rows_read(db, read):
+    """Count index entries and table rows that one transaction reads."""
+
+    counter = (
+        "SELECT sum(pg_stat_get_xact_tuples_returned(i.indexrelid)"
+        "+pg_stat_get_xact_tuples_fetched(i.indexrelid))::bigint AS entries,"
+        "sum(DISTINCT pg_stat_get_xact_tuples_returned(i.indrelid))::bigint AS scanned "
+        "FROM pg_index i WHERE i.indrelid IN ('deltallm_accounting_usage_facts_v2'::regclass,"
+        "'deltallm_accounting_usage_rollups_v2'::regclass,'deltallm_spendlog_events'::regclass)"
+    )
+    async with db.tx() as tx:
+        before = (await tx.query_raw(counter))[0]
+        result = await read(tx)
+        after = (await tx.query_raw(counter))[0]
+    return result, sum(int(after[key]) - int(before[key]) for key in before)
+
+
+async def test_busy_tenant_does_not_increase_the_read_of_other_scopes(accounting_db):
+    clients, _ = accounting_db
+    db = clients[0]
+    tag = uuid4().hex
+    unused = [f"unused-{index}:{tag}" for index in range(100)]
+    # The period has a partial day at each end, and the busy tenant has facts in both.
+    period = ("2026-02-03T13:00:00+00:00", "2026-02-20T13:00:00+00:00")
+    try:
+        await _seed_usage(db, tag)
+        for table in ("deltallm_accounting_usage_facts_v2", "deltallm_accounting_usage_rollups_v2"):
+            # One organization owns all rows. The planner then sees no benefit in
+            # the organization column, and can prefer an index without it.
+            await db.execute_raw(f"ANALYZE {table}")
+        for scope in _COLUMNS:
+            for limits in (period, (None, None)):
+                totals, read = await _rows_read(
+                    db, lambda tx: _usage(tx, scope, unused, [limits] * 100, [True] * 100)
+                )
+                assert set(totals.values()) == {Decimal(0)}
+                assert read == 0, (scope, limits, read)
+    finally:
+        await _remove_usage(db, tag)
+
+
+async def test_native_database_does_not_read_the_legacy_history(accounting_db):
+    clients, _ = accounting_db
+    db = clients[0]
+    tag = uuid4().hex
+    try:
+        # Without a projector checkpoint, no charge can be in both records.
+        await _seed_usage(db, tag, copied=False)
+        await db.execute_raw("DELETE FROM deltallm_spendlog_events WHERE id LIKE $1||':%'", tag)
+        totals, read = await _rows_read(
+            db, lambda tx: _usage(tx, "api_key", [f"key:{tag}"], [(None, None)], [True])
+        )
+        assert totals == {f"key:{tag}": Decimal(540 * 541 // 2) / 1_000_000}
+        rollups = await db.query_raw(
+            "SELECT count(*)::integer AS count FROM deltallm_accounting_usage_rollups_v2 "
+            "WHERE api_key='key:'||$1 AND bucket_kind='month'",
+            tag,
+        )
+        # One index entry and one table row for each month rollup, and no facts.
+        assert read == 2 * rollups[0]["count"]
     finally:
         await _remove_usage(db, tag)
 
@@ -157,39 +251,25 @@ async def test_page_without_a_period_does_not_break_a_later_page_with_one():
         await db.disconnect()
 
 
-async def test_lifetime_total_reads_rollups_and_not_each_fact(accounting_db):
-    clients, _ = accounting_db
-    db = clients[0]
-    tag = uuid4().hex
-    try:
-        await _seed_usage(db, tag)
-        await db.execute_raw(
-            "DELETE FROM deltallm_accounting_usage_facts_v2 WHERE api_key='key:'||$1", tag
-        )
-        total = await _usage(db, "api_key", [f"key:{tag}"], [None], [False])
-        assert total == {f"key:{tag}": Decimal(540 * 541 // 2) / 1_000_000}
-        settings = await db.query_raw(
-            "SELECT proconfig::text AS config FROM pg_proc "
-            "WHERE proname='deltallm_accounting_scope_usage'"
-        )
-        assert "jit=off" in settings[0]["config"] and "enable_seqscan=off" in settings[0]["config"]
-    finally:
-        await _remove_usage(db, tag)
+_OPEN = (None, None)
 
 
 @pytest.mark.parametrize(
-    ("scope", "ids", "starts", "current"),
+    ("scope", "ids", "periods", "current"),
     [
-        ("team_model", ["a"], [None], [True]),
+        ("team_model", ["a"], [_OPEN], [True]),
         ("api_key", [], [], []),
-        ("api_key", ["a"], [None, None], [True]),
-        ("api_key", ["a"] * 501, [None] * 501, [True] * 501),
+        ("api_key", ["a"], [_OPEN, _OPEN], [True]),
+        ("api_key", ["a"], [_OPEN], [True, True]),
+        ("api_key", ["a"] * 501, [_OPEN] * 501, [True] * 501),
+        ("api_key", ["a"], [("2026-01-01T00:00:00+00:00", None)], [True]),
+        ("api_key", ["a"], [("2026-01-02T00:00:00+00:00", "2026-01-02T00:00:00+00:00")], [True]),
     ],
 )
-async def test_invalid_usage_page_is_rejected(accounting_db, scope, ids, starts, current):
+async def test_invalid_usage_page_is_rejected(accounting_db, scope, ids, periods, current):
     clients, _ = accounting_db
     with pytest.raises(RawQueryError, match="accounting_scope_usage_page"):
-        await _usage(clients[0], scope, ids, starts, current)
+        await _usage(clients[0], scope, ids, periods, current)
 
 
 async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
@@ -208,7 +288,7 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
         keys_endpoints, "get_auth_scope", lambda *args, **kwargs: AuthScope(is_platform_admin=True)
     )
 
-    async def spend():
+    async def spend(*, status=None, sort_by="created_at", sort_direction="desc"):
         result = await keys_endpoints.list_keys(
             SimpleNamespace(app=SimpleNamespace(state=state)),
             search=None,
@@ -218,10 +298,10 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
             organization_id=None,
             owner=None,
             owner_account_id=None,
-            status=None,
+            status=status,
             last_used=None,
-            sort_by="created_at",
-            sort_direction="desc",
+            sort_by=sort_by,
+            sort_direction=sort_direction,
             limit=10,
             offset=0,
             authorization=None,
@@ -252,7 +332,15 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
         )
         worker, _ = recovery(db, generation)
         assert await worker.run_once(expires_at=deadline()) == 0
+        # The old counter of the key row is at its cap. It is not the balance.
+        await db.execute_raw(
+            "UPDATE deltallm_verificationtoken SET spend=10,spend_exact=10 WHERE token=$1", stuck
+        )
         assert await spend() == {stuck: None, healthy: 0.0}
+        assert await spend(status="budget_exhausted") == {}
+        for direction in ("asc", "desc"):
+            listed = await spend(sort_by="budget_used", sort_direction=direction)
+            assert list(listed) == [healthy, stuck]
         await db.execute_raw(
             "UPDATE deltallm_accounting_budget_windows SET reserved_exact=0 "
             "WHERE generation=$1 AND scope_id=$2",

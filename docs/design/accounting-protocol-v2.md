@@ -284,23 +284,37 @@ No threshold query, recipient lookup, or notification send runs during admission
 Large reporting reads can time out explicitly; they must not use the inference pool
 as a fallback.
 
-Migration `20270101210000_accounting_scope_usage_totals` adds the read function
+Migration `20270101210200_accounting_scope_usage_totals` adds the read function
 `deltallm_accounting_scope_usage`. Balance reads do not add up all facts of a scope
 any more. A lifetime total reads the month rollups. A period total reads the day
-rollups and the facts of the first partial UTC day. One projection statement writes
-each fact and its rollups, so the two totals are equal. When the legacy balance is
-current, the function subtracts the facts that the legacy log also contains. That
-part reads only the legacy rows that are not older than the first fact of the scope.
-Native requests add facts, not legacy rows, so this part does not increase with each
-request.
+rollups, adds the facts of the first partial UTC day, and subtracts the facts from the
+period end to the end of its UTC day. One projection statement writes each fact and its
+rollups, so the two totals are equal. Each row comparison starts with the scope column.
+Only the index of that scope can serve it. Thus the traffic of one tenant does not
+increase the read of another tenant.
+
+A current legacy balance already contains the charges that the compatibility projector
+copied to the legacy log. The function subtracts those facts. It finds them by event ID,
+because the two records can have different times. The projector makes a checkpoint for
+its generation before it copies a charge. A generation without that checkpoint has no
+copied charge, and the function does not read its facts for this part. A database that
+ran the compatibility projector before native execution checks each fact of that
+generation in the budget period. A lifetime read then has the cost of the earlier
+release. Do not delete projection checkpoints.
 
 The function needs a key index and a user index on the rollups. Organizations and
-teams have one already. A rollup row has one entry in each index, and a later update
-of the row does not change the indexed columns. In a local test with 600,000 facts
-and 36,480 rollup rows, a lifetime read of three keys decreased from 818 ms to 28 ms.
-Each new index used less than 0.4 MB. A full rewrite of all rollup rows took 0.02 ms
-more for each row. The reporting worker does these writes, not the inference path.
-There is no new usage-fact index and no per-request counter write.
+teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
+and `20270101210100_accounting_usage_rollup_user_index` build them concurrently, because
+a blocked reporting worker makes its projection slot not ready, and new funding needs a
+ready slot. A rollup row has one entry in each index, and a later update of the row does
+not change the indexed columns.
+
+In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, a
+lifetime read of three keys decreased from approximately 2,000 ms to less than 60 ms.
+A read of 500 organizations with no usage used 53 ms. Each new index used less than
+0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. The reporting
+worker does these writes, not the inference path. There is no new usage-fact index and
+no per-request counter write.
 
 Deploy these additive migrations before the application update. Old application
 versions also receive the database fence and funded-grant scope data. Rollback

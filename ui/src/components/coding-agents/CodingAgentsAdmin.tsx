@@ -13,7 +13,7 @@ import { keys, teams, type ApiKey, type TeamRecord } from '../../lib/api';
 import type { KeyRemovalResult } from '../../lib/api/keyRevocations';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
 import { SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
-import { CODING_AGENTS, codingAgentInfo, currentPeriodSpend, type CodingAgentId } from '../../lib/codingAgentSetup';
+import { CODING_AGENTS, codingAgentInfo, currentPeriodSpend, periodSpendTotal, type CodingAgentId } from '../../lib/codingAgentSetup';
 import { navSectionLabel } from '../../lib/navigation';
 
 const HEAD = 'whitespace-nowrap border-b border-gray-200 px-2.5 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-500';
@@ -116,8 +116,7 @@ export default function CodingAgentsAdmin() {
   const totals = useMemo(() => {
     const active = rows.filter((row) => !row.expires || Date.parse(row.expires) > now);
     return {
-      spend: active.reduce((sum, row) => sum + (currentPeriodSpend(row, now) ?? 0), 0),
-      unknown: active.filter((row) => currentPeriodSpend(row, now) == null).length,
+      ...periodSpendTotal(active, now),
       budget: active.reduce((sum, row) => sum + (row.max_budget || 0), 0),
       expiring: active.filter((row) => row.expires && Date.parse(row.expires) - now < WEEK_MS).length,
     };
@@ -160,7 +159,9 @@ export default function CodingAgentsAdmin() {
       </ChipMenu>
       {rows.length > 0 ? (
         <span className="ml-auto text-xs text-gray-500">
-          Today <b className="font-semibold text-gray-900">{money(totals.spend)}</b> of {money(totals.budget)}
+          Today {totals.spend == null
+            ? <b className="font-semibold text-amber-700" title={SPEND_UNAVAILABLE_HELP}>unavailable</b>
+            : <>{totals.unknown > 0 ? 'at least ' : ''}<b className="font-semibold text-gray-900">{money(totals.spend)}</b></>} of {money(totals.budget)}
           {totals.unknown > 0 ? <> · <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>{totals.unknown} without a spend value</span></> : null}
           {totals.expiring > 0 ? <> · <span className="text-amber-700">{totals.expiring} {totals.expiring === 1 ? 'key expires' : 'keys expire'} this week</span></> : null}
         </span>

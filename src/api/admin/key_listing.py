@@ -31,7 +31,10 @@ _BUDGET_WINDOW_JOIN = """
 
 def _spend_sql(native_accounting: bool) -> str:
     if native_accounting:
-        return "COALESCE(bw.committed_exact, vt.spend_exact, vt.spend::numeric)"
+        # A missing window is an unknown balance, as in the list response. The
+        # old counter of the key row is not a substitute. NULL sorts last, and
+        # the budget filter does not match it.
+        return "bw.committed_exact"
     return "vt.spend::numeric"
 
 
