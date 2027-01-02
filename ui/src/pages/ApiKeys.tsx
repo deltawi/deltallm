@@ -4,7 +4,7 @@ import Button from '../components/Button';
 import KeyRevocationNotice from '../components/KeyRevocationNotice';
 import type { KeyRemovalResult } from '../lib/api/keyRevocations';
 import { useState, useEffect, useMemo } from 'react';
-import { useApi } from '../lib/hooks';
+import { useApi, useApiList } from '../lib/hooks';
 import { keys, organizations, serviceAccounts, teams } from '../lib/api';
 import {
   assetAccessLoadErrorMessage,
@@ -24,9 +24,14 @@ import ApiKeysMobileList from '../components/api-keys/ApiKeysMobileList';
 import ApiKeysFilterBar, { ApiKeysSortControl } from '../components/api-keys/ApiKeysFilterBar';
 import ApiKeyEditorDialog from '../components/api-keys/ApiKeyEditorDialog';
 import ApiKeySecretDialog from '../components/api-keys/ApiKeySecretDialog';
+import KeyBudgetBar from '../components/api-keys/KeyBudgetBar';
+import KeyListError from '../components/api-keys/KeyListError';
+import UnknownSpendNotice from '../components/api-keys/UnknownSpendNotice';
 import type { KeyTeamOption as TeamOption } from '../components/api-keys/ApiKeyDetailsFields';
 import { emptyKeyForm, keyMutationPayload, validateKeyForm, type KeyFormState } from '../lib/apiKeyForm';
 import { keyLastUsedDisplay } from '../lib/apiKeyLastUsed';
+import { countUnknownSpend, currentPeriodSpend, SPEND_UNAVAILABLE_HELP } from '../lib/apiKeySpend';
+import { useBalanceRefresh } from '../lib/balanceRefresh';
 import {
   DEFAULT_KEY_LIST_SORT,
   EMPTY_KEY_LIST_FILTERS,
@@ -64,18 +69,16 @@ function maskKey(token: string) {
   return token.substring(0, 8) + '...' + token.substring(token.length - 4);
 }
 
-function BudgetBar({ spend, max_budget }: { spend: number; max_budget: number | null }) {
-  if (!max_budget) return <span className="text-gray-400 text-xs">No limit</span>;
-  const pct = Math.min(100, (spend / max_budget) * 100);
+function BudgetBar({ spend, max_budget }: { spend: number | null; max_budget: number | null }) {
+  if (spend == null) return <span className="text-xs text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable <span className="text-gray-400">/ {max_budget == null ? 'No limit' : `$${max_budget}`}</span></span>;
+  if (max_budget == null) return <span className="text-gray-400 text-xs">No limit</span>;
   return (
     <div className="w-24">
       <div className="flex justify-between text-xs mb-0.5">
         <span>${spend.toFixed(2)}</span>
         <span className="text-gray-400">${max_budget}</span>
       </div>
-      <div className="h-1.5 bg-gray-100 rounded-full overflow-hidden">
-        <div className={`h-full rounded-full ${pct > 90 ? 'bg-red-500' : pct > 70 ? 'bg-yellow-500' : 'bg-blue-500'}`} style={{ width: `${pct}%` }} />
-      </div>
+      <KeyBudgetBar spend={spend} maxBudget={max_budget} />
     </div>
   );
 }
@@ -99,13 +102,16 @@ export default function ApiKeys() {
   const [listSort, setListSort] = useState<KeyListSort>(DEFAULT_KEY_LIST_SORT);
   const pageSize = 10;
   const myKeysMode = viewTab === 'my';
-  const listQuery = useMemo(() => keyListQuery(filters, listSort), [filters, listSort]);
-  const { data: result, loading, refetch } = useApi(
-    (signal) => keys.list({ search, my_keys: myKeysMode || undefined, ...listQuery, limit: pageSize, offset: pageOffset }, signal),
-    [search, pageOffset, myKeysMode, listQuery],
+  const listQuery = useMemo(
+    () => ({ search, my_keys: myKeysMode || undefined, ...keyListQuery(filters, listSort), limit: pageSize, offset: pageOffset }),
+    [search, myKeysMode, filters, listSort, pageOffset],
   );
+  const list = useApiList(listQuery, keys.list);
+  const { data: result, loading, error: listError, refetch } = list;
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
-  const items = result?.data || [];
+  const now = useBalanceRefresh(list);
+  // A native balance is only for the period that it was read in.
+  const items = (result?.data ?? []).map((row) => (result?.native_balances === false ? row : { ...row, spend: currentPeriodSpend(row, now, result?.native_balances) }));
   const pagination = result?.pagination;
   const { data: teamsResult } = useApi(() => teams.list({ limit: 500 }), []);
   const teamsList = useMemo<TeamOption[]>(
@@ -470,7 +476,7 @@ export default function ApiKeys() {
     { key: 'owner', header: 'Owner', render: (row: ApiKey) => <span className="text-sm">{ownerLabel(row)}</span> },
     { key: 'status', header: 'Status', render: (row: ApiKey) => <KeyStatus row={row} /> },
     { key: 'last_used_at', header: 'Last used', sortKey: 'last_used', defaultDirection: 'desc' as const, render: (row: ApiKey) => <LastUsed value={row.last_used_at} /> },
-    { key: 'budget', header: 'Budget', sortKey: 'budget_used', defaultDirection: 'desc' as const, render: (row: ApiKey) => <BudgetBar spend={row.spend || 0} max_budget={row.max_budget} /> },
+    { key: 'budget', header: 'Budget', sortKey: 'budget_used', defaultDirection: 'desc' as const, render: (row: ApiKey) => <BudgetBar spend={row.spend} max_budget={row.max_budget} /> },
     { key: 'rpm_limit', header: 'RPM', render: (row: ApiKey) => row.rpm_limit != null ? <span className="text-xs font-medium">{Number(row.rpm_limit).toLocaleString()}</span> : <span className="text-gray-400 text-xs">No limit</span> },
     { key: 'output_tpm_limit', header: 'Output TPM', render: (row: ApiKey) => row.output_tpm_limit == null ? 'No limit' : row.output_tpm_limit.toLocaleString() },
     { key: 'tpm_limit', header: 'TPM', render: (row: ApiKey) => row.tpm_limit != null ? <span className="text-xs font-medium">{Number(row.tpm_limit).toLocaleString()}</span> : <span className="text-gray-400 text-xs">No limit</span> },
@@ -539,7 +545,10 @@ export default function ApiKeys() {
     ? assetAccessLoadErrorMessage((editItem ? editAssetAccessError : null) || activeAssetAccessError)
     : null;
 
-  const emptyMessage = filtering
+  const unknownSpendCount = listError ? 0 : countUnknownSpend(result?.data ?? [], now, result?.native_balances);
+  const emptyMessage = listError
+    ? 'The API keys did not load'
+    : filtering
     ? 'No keys match these filters'
     : myKeysMode ? 'You have no personal keys yet' : 'No API keys created yet';
   const createTeamOptions = isSelfServiceCreate ? selfServiceTeams : teamsList;
@@ -568,8 +577,12 @@ export default function ApiKeys() {
           <Plus className="h-4 w-4" /> {myKeysMode && !isAdmin ? 'Create Personal Key' : 'Create Key'}
         </Button>
       ) : null}
-      notice={pageError ? (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div>
+      notice={pageError || listError || unknownSpendCount > 0 ? (
+        <div className="space-y-3">
+          {pageError ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
+          {listError ? <KeyListError error={listError} stale={result != null} onRetry={refetch} /> : null}
+          {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={refetch} /> : null}
+        </div>
       ) : null}
       toolbar={(
         <div className="space-y-3">
@@ -610,7 +623,7 @@ export default function ApiKeys() {
       {revocation && <KeyRevocationNotice key={revocation.invalidation_id} result={revocation} />}
       <div className="hidden md:block">
         <ContentCard>
-          <DataTable columns={columns} data={items} loading={loading} emptyMessage={emptyMessage} pagination={pagination} onPageChange={setPageOffset} sort={listSort} onSortChange={changeTableSort} />
+          <DataTable columns={columns} data={items} loading={loading && !result} emptyMessage={emptyMessage} pagination={pagination} onPageChange={setPageOffset} sort={listSort} onSortChange={changeTableSort} />
         </ContentCard>
       </div>
       <div className="md:hidden">

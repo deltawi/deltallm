@@ -10,10 +10,12 @@ import pytest
 from prisma.errors import RawQueryError
 
 from src.billing.accounting.accounting_protocol import AccountingScope, ReserveDecision
+from src.billing.accounting.reporting.accounting_projection import AccountingProjectionWorker
 from src.billing.spend.spend import SpendTrackingService
 from src.db.accounting.accounting_budget_reads import AccountingBudgetReadRepository
 from src.billing.accounting.journal.accounting_recovery import RecoveryAction
 from src.db.accounting.accounting_recovery import AccountingRecoveryRepository
+from src.db.accounting.reporting.accounting_projection import AccountingProjectionRepository
 from src.db.accounting.reporting.accounting_read_model import AccountingReadModelRepository
 from tests.test_accounting_budget_policy_history_postgres import _POLICIES, complete, owners
 from tests.test_accounting_budget_regressions_postgres import issuer
@@ -119,6 +121,10 @@ async def test_cap_toggle_after_reset_keeps_current_charge_once(accounting_db, s
         item = fresh(item)
         terminal = await complete(db, generation, item)
         if projected:
+            # The projector always makes its checkpoints before it copies a charge.
+            await AccountingProjectionRepository(db).initialize(
+                projection_name=AccountingProjectionWorker.PROJECTION_NAME, generation=generation
+            )
             await SpendTrackingService(db).log_batch_once(
                 [
                     (str(event.event_id), "spend", event.spend_payload)

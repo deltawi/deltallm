@@ -119,7 +119,7 @@ How the Admin UI behaves:
 - Two minutes before an idle session ends, the UI asks **Are you still there?** with a **Stay signed in** button. If you used the keyboard or mouse in the tab during the last few minutes, the session renews without asking.
 - When a session ends, the UI sends you to the login page with the reason (inactivity, time limit, or ended elsewhere), then back to the page you were on after you sign in.
 - Returning to a tab whose session already ended goes straight to the login page.
-- Background requests, such as auto-refresh on the Usage page, send `X-DeltaLLM-Background: 1` and do not count as activity, so an unattended tab still signs out.
+- Background requests, such as auto-refresh on the Usage page and the automatic read of a key balance after its budget period, send `X-DeltaLLM-Background: 1` and do not count as activity, so an unattended tab still signs out.
 
 Activity is recorded at most once a minute per session, so the idle timeout can end up to a minute early. Trusted Console customer sessions are not affected; the Console keeps refreshing them.
 

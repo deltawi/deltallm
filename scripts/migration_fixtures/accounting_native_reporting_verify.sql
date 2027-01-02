@@ -31,7 +31,7 @@ BEGIN
     IF (SELECT count(*) FROM pg_index
       WHERE indrelid='deltallm_accounting_usage_facts_v2'::regclass AND indisvalid)<>11
       OR (SELECT count(*) FROM pg_index
-        WHERE indrelid='deltallm_accounting_usage_rollups_v2'::regclass AND indisvalid)<>4
+        WHERE indrelid='deltallm_accounting_usage_rollups_v2'::regclass AND indisvalid)<>6
       OR NOT EXISTS (SELECT 1 FROM pg_index
         WHERE indexrelid='deltallm_accounting_terminal_projection_idx'::regclass
           AND indisvalid AND indisready AND indpred IS NOT NULL) THEN

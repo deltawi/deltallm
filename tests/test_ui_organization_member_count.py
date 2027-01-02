@@ -11,6 +11,7 @@ from src.api.admin.endpoints.common import AuthScope
 from src.auth.roles import Permission
 from src.db.accounting.accounting_budget_reads import (
     AccountingBudgetBalance,
+    AccountingBudgetPage,
     AccountingBudgetReadRepository,
 )
 from src.billing.accounting.accounting_protocol import AccountingScope
@@ -154,8 +155,9 @@ async def test_native_spend_overlay_keeps_authorized_scope_and_admin_response_co
         ),
     )
     repository = AccountingBudgetReadRepository(db)
-    repository.balances = AsyncMock(
-        return_value={"org-visible": AccountingBudgetBalance("org-visible", Decimal("0.6"), None)}
+    balance = AccountingBudgetBalance("org-visible", Decimal("0.6"), None)
+    repository.read_page = AsyncMock(
+        return_value=AccountingBudgetPage(balances={"org-visible": balance}, unavailable={})
     )
     test_app.state.accounting_budget_reads = repository
     response = await client.get("/ui/api/organizations")
@@ -163,4 +165,6 @@ async def test_native_spend_overlay_keeps_authorized_scope_and_admin_response_co
     rows = response.json()["data"]
     assert len(rows) == 1 and rows[0]["organization_id"] == "org-visible"
     assert rows[0]["spend"] == 0.6
-    repository.balances.assert_awaited_once_with(AccountingScope.ORGANIZATION, ["org-visible"])
+    repository.read_page.assert_awaited_once_with(
+        AccountingScope.ORGANIZATION, ["org-visible"], partial=False
+    )

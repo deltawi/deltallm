@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
+
+from src.db.accounting.accounting_budget_reads import (
+    AccountingBudgetBalance,
+    AccountingBudgetPage,
+    BalanceUnavailableReason,
+    budget_window_balance,
+)
 
 KeyOwnerFilter = Literal["person", "service_account", "unassigned"]
 KeyStatusFilter = Literal["active", "expired", "expiring", "budget_exhausted"]
@@ -17,7 +25,7 @@ EXPIRING_SOON_DAYS = 7
 # budgets read the current committed window instead, as the list response does.
 _BUDGET_WINDOW_JOIN = """
     LEFT JOIN LATERAL (
-        SELECT w.committed_exact
+        SELECT w.committed_exact, w.window_ends_at
         FROM deltallm_accounting_protocols p
         JOIN deltallm_accounting_budget_windows w
           ON w.protocol_name = p.protocol_name AND w.generation = p.generation
@@ -29,9 +37,21 @@ _BUDGET_WINDOW_JOIN = """
 """
 
 
+BUDGET_WINDOW_COLUMNS = """,
+    bw.committed_exact::text AS window_committed, bw.window_ends_at,
+    vt.max_budget::text AS window_max_budget
+"""
+
+# A limit that is not a number permits no comparison, so it is an unknown limit.
+_LIMIT_SQL = "NULLIF(vt.max_budget::numeric, 'NaN'::numeric)"
+
+
 def _spend_sql(native_accounting: bool) -> str:
     if native_accounting:
-        return "COALESCE(bw.committed_exact, vt.spend_exact, vt.spend::numeric)"
+        # A missing window or an invalid amount is an unknown balance, as in the
+        # list response. The old counter of the key row is not a substitute. NULL
+        # sorts last, and the budget filter does not match it.
+        return "NULLIF(bw.committed_exact, 'NaN'::numeric)"
     return "vt.spend::numeric"
 
 
@@ -43,6 +63,32 @@ def needs_budget_window(
 
 def budget_window_join() -> str:
     return _BUDGET_WINDOW_JOIN
+
+
+def pop_window_balances(rows: Sequence[dict[str, Any]]) -> AccountingBudgetPage:
+    """Remove ``BUDGET_WINDOW_COLUMNS`` from the rows, and return their balances.
+
+    A later read can find another window or another budget policy. The sort or the
+    filter used these values, so the list must show them, also when a balance is
+    unknown. A key without a finite budget is not in the result.
+    """
+
+    balances: dict[str, AccountingBudgetBalance] = {}
+    unavailable: dict[str, BalanceUnavailableReason] = {}
+    for row in rows:
+        token = row["token"]
+        window = budget_window_balance(
+            token,
+            max_budget=row.pop("window_max_budget"),
+            committed=row.pop("window_committed"),
+            ends_at=row.pop("window_ends_at"),
+            budget_duration=row["budget_duration"],
+        )
+        if isinstance(window, BalanceUnavailableReason):
+            unavailable[token] = window
+        elif window is not None:
+            balances[token] = window
+    return AccountingBudgetPage(balances, unavailable)
 
 
 def append_key_list_filters(
@@ -77,9 +123,7 @@ def append_key_list_filters(
             f"vt.expires > NOW() AND vt.expires <= NOW() + INTERVAL '{EXPIRING_SOON_DAYS} days'"
         )
     elif status == "budget_exhausted":
-        clauses.append(
-            f"vt.max_budget IS NOT NULL AND {_spend_sql(native_accounting)} >= vt.max_budget::numeric"
-        )
+        clauses.append(f"{_spend_sql(native_accounting)} >= {_LIMIT_SQL}")
     if last_used == "never":
         clauses.append("lu.last_used_at IS NULL")
     elif last_used in ("active_7d", "active_30d"):
@@ -103,7 +147,12 @@ def key_list_order_sql(
     elif sort_by == "expires":
         expression = "vt.expires"
     elif sort_by == "budget_used":
-        expression = f"CASE WHEN vt.max_budget > 0 THEN {_spend_sql(native_accounting)} / vt.max_budget::numeric END"
+        spend = _spend_sql(native_accounting)
+        # A known zero budget is fully used, as the key list shows it.
+        expression = (
+            f"CASE WHEN {_LIMIT_SQL} > 0 THEN {spend} / {_LIMIT_SQL} "
+            f"WHEN {_LIMIT_SQL} = 0 AND {spend} IS NOT NULL THEN 1 END"
+        )
     else:
         expression = "vt.created_at"
     # Empty values (never used, no expiry, no budget) always go last, and the

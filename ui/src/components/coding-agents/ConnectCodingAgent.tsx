@@ -3,21 +3,24 @@ import { SquareTerminal } from 'lucide-react';
 import Button from '../Button';
 import ConfirmDialog from '../ConfirmDialog';
 import { IndexShell } from '../admin/shells';
+import KeyListError from '../api-keys/KeyListError';
+import UnknownSpendNotice from '../api-keys/UnknownSpendNotice';
 import { Skeleton } from '../usage/ReportBits';
 import AgentSetupPanel from './AgentSetupPanel';
 import KeySetupDrawer from './KeySetupDrawer';
 import { FIELD } from './fieldClass';
 import { Field, MoneyInput } from './fields';
 import { useKeyFirstUse } from './useKeyFirstUse';
-import { useApi } from '../../lib/hooks';
+import { useApi, useApiList } from '../../lib/hooks';
 import { useAuth } from '../../lib/auth';
 import { keys, teams, type ApiKey } from '../../lib/api';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
+import { countUnknownSpend, currentPeriodSpend } from '../../lib/apiKeySpend';
+import { useBalanceRefresh } from '../../lib/balanceRefresh';
 import {
   CODING_AGENTS,
   codingAgentInfo,
   codingAgentKeyName,
-  currentPeriodSpend,
   defaultAgentModels,
   defaultSmallModel,
   expiryFromDays,
@@ -32,6 +35,8 @@ const AGENT_HINTS: Record<CodingAgentId, string> = {
   opencode: 'Open source CLI',
   other: 'Any OpenAI or Anthropic client',
 };
+
+const MY_KEYS = { coding_agent: true, my_keys: true, limit: 100 };
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -95,8 +100,8 @@ export default function ConnectCodingAgent() {
   const smallModel = useMemo(() => defaultSmallModel(agent, models, mainModel), [agent, models, mainModel]);
   useEffect(() => setMainModel(defaultAgentModels(agent, models).main), [agent, models]);
 
-  const myKeys = useApi((signal) => keys.list({ coding_agent: true, my_keys: true, limit: 100 }, signal), []);
-  const now = Date.now();
+  const myKeys = useApiList(MY_KEYS, keys.list);
+  const now = useBalanceRefresh(myKeys);
 
   const create = async () => {
     const amount = Number(budget);
@@ -141,6 +146,7 @@ export default function ConnectCodingAgent() {
 
   const expiryLabel = expiryChoices.find((option) => option.days === expiryDays)?.label ?? '';
   const agentKeys = myKeys.data?.data ?? [];
+  const unknownSpendCount = myKeys.error ? 0 : countUnknownSpend(agentKeys, now, myKeys.data?.native_balances);
 
   let body: React.ReactNode;
   if (teamList.loading && !teamList.data) {
@@ -254,7 +260,9 @@ export default function ConnectCodingAgent() {
         {body}
         <section aria-labelledby="my-agent-keys" className="grid gap-2">
           <h2 id="my-agent-keys" className="text-[13px] font-semibold text-gray-900">Your agent keys</h2>
-          <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+          {myKeys.error ? <KeyListError error={myKeys.error} stale={myKeys.data != null} onRetry={myKeys.refetch} /> : null}
+          {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={myKeys.refetch} /> : null}
+          {myKeys.error && !myKeys.data ? null : <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
             {myKeys.loading && !myKeys.data ? (
               <div className="grid gap-2 p-4">{Array.from({ length: 2 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}</div>
             ) : agentKeys.length === 0 ? (
@@ -263,7 +271,7 @@ export default function ConnectCodingAgent() {
               <ul className="divide-y divide-gray-100">
                 {agentKeys.map((row) => {
                   const used = keyLastUsedDisplay(row.last_used_at, now);
-                  const spend = currentPeriodSpend(row, now);
+                  const spend = currentPeriodSpend(row, now, myKeys.data?.native_balances);
                   return (
                     <li key={row.token} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-4 py-2.5 text-[13px]">
                       <span className="inline-flex min-w-[120px] items-center gap-1.5 font-medium text-gray-900">
@@ -271,7 +279,7 @@ export default function ConnectCodingAgent() {
                         {codingAgentInfo(row.coding_agent?.agent).label}
                       </span>
                       <span className="text-gray-600">{row.team_alias || row.team_id}</span>
-                      <span className="tabular-nums text-gray-700">Today ${spend.toFixed(2)}{row.max_budget ? ` / $${row.max_budget}` : ''}</span>
+                      <span className="tabular-nums text-gray-700">Today {spend == null ? 'unavailable' : `$${spend.toFixed(2)}`}{row.max_budget == null ? '' : ` / $${row.max_budget}`}</span>
                       <span className="text-gray-500">{row.expires ? `Expires ${new Date(row.expires).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}` : 'No expiry'}</span>
                       <span className="text-gray-500" title={used.title || undefined}>Last used {used.label.toLowerCase()}</span>
                       <span className="ml-auto inline-flex gap-1">
@@ -283,7 +291,7 @@ export default function ConnectCodingAgent() {
                 })}
               </ul>
             )}
-          </div>
+          </div>}
         </section>
       </div>
       {setupKey ? <KeySetupDrawer apiKey={setupKey} onClose={() => setSetupKey(null)} /> : null}

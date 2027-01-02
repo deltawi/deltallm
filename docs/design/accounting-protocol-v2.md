@@ -257,16 +257,20 @@ writers if those bounds prevent index creation. Existing grant row cleanup and
 vacuum ownership do not change.
 
 Native admin GET responses read committed balances from current hard-budget
-windows. Unlimited and soft-only scopes read projected native facts plus retained
+windows. Unlimited and soft-only scopes read projected native usage plus retained
 legacy period balances. Hour, day, and month periods use the existing reset policy
 and monthly anchor. An overdue legacy period does not carry its old balance into
 the current period. These are control-pool reads: at most 500 authorized identities
 per page, one or two database calls, and a two-second page deadline. Legacy nested
 team lists use bounded pages under one response deadline. A missing finite-budget
-authority returns `503`, not zero. The JSON spend field remains numeric. Native
-facts can lag until reporting completes, and window balances can lag until grant
-settlement. Mutation receipts do not depend on a reporting refresh; use the GET
-response to obtain the current balance.
+authority is unknown, not zero. The key list returns `null` for the spend and the
+reset time of that key, and keeps the other keys. The organization, team, single-user
+and `GET /v1/key` reads return `503`. `GET /ui/api/principals` does not use native
+balances, and returns the retained legacy counter of the linked runtime user.
+A known JSON spend field remains numeric. Native usage can lag until reporting
+completes, and window balances can lag until grant settlement. Mutation receipts
+do not depend on a reporting refresh; use the GET response to obtain the current
+balance.
 
 The existing budget notification worker owns threshold discovery when accounting
 v2 is enabled. It reads at most 32 active organizations per cycle on the control
@@ -279,9 +283,50 @@ the cursor past that page. The next full pass retries it from durable policy and
 balances. Later pages can proceed. A failed organization-list read keeps the
 cursor because its next page boundary is unknown. Cancellation stops the scan.
 No threshold query, recipient lookup, or notification send runs during admission.
-The existing scope/time indexes serve balance reads; this change adds no usage-fact
-index or per-request counter write. Large reporting reads can time out explicitly;
-they must not use the inference pool as a fallback.
+Large reporting reads can time out explicitly; they must not use the inference pool
+as a fallback.
+
+Migration `20270101210200_accounting_scope_usage_totals` adds the read function
+`deltallm_accounting_scope_usage`. Balance reads do not add up all facts of a scope
+any more. A lifetime total reads the month rollups. A period total reads the day
+rollups, adds the facts of the first partial UTC day, and subtracts the facts from the
+period end to the end of its UTC day. One projection statement writes each fact and its
+rollups, so the two totals are equal. A period that starts and ends at 00:00 UTC reads
+no facts. Each part requires the order of the scope column, and sorts are disabled in
+the function. Only the index that starts with this column gives that order. Thus the
+traffic of one tenant does not increase the read of another tenant.
+
+A current legacy balance already contains the charges that the compatibility projector
+copied to the legacy log. Each projector makes checkpoints for a generation before it
+writes. Thus only a generation with the checkpoints of both projectors can have a copied
+charge. Operators must not run native and compatibility reporting for the same
+generation, but the read must stay correct if they did. Rollups do not show which charges
+have a copy. In such a database, the function returns a null total for a scope that has a
+legacy row and a current legacy balance. The balance read then adds up the facts of that
+scope, and uses one lookup by event ID for each fact. This is the previous read, so it
+can pass the read time limit for a busy scope. All other scopes use the rollups, and the key
+list keeps their balances when that read fails. Do not delete projection checkpoints.
+
+The function needs a key index and a user index on the rollups. Organizations and
+teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
+and `20270101210100_accounting_usage_rollup_user_index` build them concurrently, because
+a blocked reporting worker makes its projection slot not ready, and new funding needs a
+ready slot. A rollup row has one entry in each index, and a later update of the row does
+not change the indexed columns.
+
+In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, a
+lifetime read of three keys decreased from approximately 2,000 ms to less than 20 ms.
+A read of 500 organizations with no usage used less than 20 ms. Each new index used less
+than 0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. The
+reporting worker does these writes, not the inference path. There is no new usage-fact
+index and no per-request counter write.
+
+The rollups have one row for each combination of owner, key, model, status and shard in a
+bucket. An organization with many keys and few requests for each key can have almost as
+many rollup rows as facts. In a local test, two organizations had 9,000 keys, 450,000 facts
+and 372,000 month rollup rows each. A lifetime read decreased from approximately 1,000 ms
+to 140 ms. With a current legacy balance, the previous read also used one lookup for each
+fact. That read decreased from approximately 5,300 ms to 150 ms.
 
 Deploy these additive migrations before the application update. Old application
 versions also receive the database fence and funded-grant scope data. Rollback

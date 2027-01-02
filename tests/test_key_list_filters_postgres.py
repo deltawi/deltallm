@@ -107,7 +107,31 @@ async def _names(db: Prisma, tag: str, monkeypatch, *, native_accounting: bool =
     defaults.update(params)
     result = await keys_endpoints.list_keys(_Request(db, native_accounting=native_accounting), **defaults)
     assert result["pagination"]["total"] == len(result["data"])
+    assert result["native_balances"] is native_accounting
     return [row["key_name"] for row in result["data"]]
+
+
+async def test_budget_used_sort_treats_a_zero_budget_as_fully_used(key_db, monkeypatch):
+    db, tag = key_db
+    await _seed(db, tag)
+    for name, spend, max_budget in (("half", 5, 10), ("over", 12, 10), ("zero", 0, 0)):
+        await db.execute_raw(
+            "INSERT INTO deltallm_verificationtoken "
+            "(id, token, key_name, team_id, spend, max_budget, created_at, updated_at) "
+            "VALUES ($1, $1, $2, $3, $4, $5, NOW() - INTERVAL '9 days', NOW())",
+            f"{name}-{tag}", name, f"team-{tag}", float(spend), float(max_budget),
+        )
+
+    async def names(**params: Any) -> list[str]:
+        return await _names(db, tag, monkeypatch, **params)
+
+    # A key without a budget stays last in both directions.
+    assert await names(sort_by="budget_used", sort_direction="desc") == [
+        "over", "Bravo", "zero", "alpha", "half", "charlie",
+    ]
+    assert await names(sort_by="budget_used", sort_direction="asc") == [
+        "half", "alpha", "Bravo", "zero", "over", "charlie",
+    ]
 
 
 @pytest.mark.parametrize("native_accounting", [False, True])
@@ -123,7 +147,11 @@ async def test_key_list_filters_and_sorts(key_db, monkeypatch, native_accounting
     assert await names(sort_by="name", sort_direction="asc") == ["alpha", "Bravo", "charlie"]
     assert await names(sort_by="last_used", sort_direction="desc") == ["alpha", "Bravo", "charlie"]
     assert await names(sort_by="expires", sort_direction="asc") == ["charlie", "Bravo", "alpha"]
-    assert await names(sort_by="budget_used", sort_direction="desc") == ["Bravo", "alpha", "charlie"]
+    # These keys have no budget window. Their native balance is unknown, so the
+    # old counter must not sort or filter them.
+    assert await names(sort_by="budget_used", sort_direction="desc") == (
+        ["charlie", "Bravo", "alpha"] if native_accounting else ["Bravo", "alpha", "charlie"]
+    )
 
     assert await names(owner="person") == ["alpha"]
     assert await names(owner="service_account") == ["Bravo"]
@@ -133,7 +161,7 @@ async def test_key_list_filters_and_sorts(key_db, monkeypatch, native_accounting
     assert await names(status="active") == ["Bravo", "alpha"]
     assert await names(status="expired") == ["charlie"]
     assert await names(status="expiring") == ["Bravo"]
-    assert await names(status="budget_exhausted") == ["Bravo"]
+    assert await names(status="budget_exhausted") == ([] if native_accounting else ["Bravo"])
 
     assert await names(last_used="never") == ["charlie"]
     assert await names(last_used="active_7d") == ["alpha"]

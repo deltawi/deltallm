@@ -821,6 +821,30 @@ async def test_mixed_role_my_keys_lists_only_owned_keys_in_authorized_scopes(
     assert _list_tokens(response.json()) == {"admin-owned", "dev-owned"}
 
 
+@pytest.mark.parametrize("native_accounting", [False, True])
+async def test_empty_my_keys_list_reports_the_balance_source(
+    client, test_app, monkeypatch: pytest.MonkeyPatch, native_accounting: bool
+):
+    _install_key_db(test_app, {})
+    if native_accounting:
+        monkeypatch.setattr(
+            test_app.state, "accounting_budget_reads", SimpleNamespace(), raising=False
+        )
+    monkeypatch.setattr(test_app.state.settings, "master_key", "mk-test", raising=False)
+
+    # The master key has no account, so it owns no keys.
+    response = await client.get(
+        "/ui/api/keys?my_keys=true", headers={"Authorization": "Bearer mk-test"}
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "data": [],
+        "pagination": {"total": 0, "limit": 100, "offset": 0, "has_more": False},
+        "native_balances": native_accounting,
+    }
+
+
 @pytest.mark.asyncio
 async def test_self_service_developer_lists_only_owned_team_keys(
     client, test_app, monkeypatch: pytest.MonkeyPatch

@@ -115,12 +115,71 @@ as a spend reset. Policy edits can read retained financial history on the contro
 pool. If an edit times out, it rolls back; drain the affected scope and retry.
 Apply migration `20261007160000_accounting_budget_policy_history` before rollout.
 
-In native mode, organization, team, key, and user admin GET responses use native
-balances. Current finite budgets use committed window balances. Unlimited scopes
-use projected facts and retained legacy history for the current budget period.
-These values can lag until settlement or projection completes. A missing finite
-authority is an explicit `503`, not a zero-spend result. Mutation receipts remain
-independent from reporting; read the entity again for its current balance.
+In native mode, organization, team, and key admin GET responses, and the GET response
+for one user, use native balances. Current finite budgets use committed window balances.
+Unlimited scopes use projected usage and retained legacy history for the current budget
+period. These values can lag until settlement or projection completes. A missing finite
+authority is unknown, not a zero-spend result. The key list returns that key with a
+`null` spend. The organization, team, and single-user reads return `503`. The
+[admin API guide](../api/admin.md#api-keys) lists these reads. `GET /ui/api/principals`
+does not use native balances. The `spend` of its linked runtime user is the retained
+legacy counter. Mutation receipts remain independent from reporting; read the entity
+again for its current balance.
+
+### Unavailable balances
+
+The API writes one warning for each admin read that has an unknown balance:
+
+```text
+Budget balances unavailable: scope=api_key requested=10 budget_window_missing=1
+```
+
+The line gives the number of affected scopes for each reason. It contains no identity.
+
+| Reason | Meaning | Action |
+| --- | --- | --- |
+| `budget_window_missing` | A scope with a `max_budget` has no current budget window. A window with reserved money does not renew until its reservations settle. | Requests for that scope can also be refused. Find and resolve the operations that did not settle. Do not force counters to zero. |
+| `database_unavailable` | The read failed, was refused, or passed its two-second limit. | Find the last `Accounting database call failed: operation=budget_read` line of the same pod. Its `reason` and `sqlstate` give the cause. Equal failures write this line only once in an interval. |
+| `invalid_balance` | The scope does not exist now, or its stored budget policy or amount is not valid. | Read the scope again. If the reason stays, examine its budget limit, duration and reset time. Save a valid budget to correct an invalid policy. If the committed amount of its budget window is not valid, a saved budget does not correct it, and the save can fail with `accounting_budget_policy_below_debits`. Arrange a verified repair of the amount. It must include the legacy spend that the window started with, and the durable charge events and grants of the window. The total of the usage facts alone is not sufficient, because it has a delay and does not contain the legacy spend. Do not set the amount to zero. |
+| `not_read` | The request stopped before it read this scope, because of an earlier failure. | Find the other reasons in the same line. |
+
+### Usage total migrations
+
+These migrations make the totals of busy unlimited scopes fast. Apply them before the
+application rollout. An older application version continues to operate with them.
+
+| Migration | Change |
+| --- | --- |
+| `20270101210000_accounting_usage_rollup_key_index` | Concurrent index build on the usage rollups |
+| `20270101210100_accounting_usage_rollup_user_index` | Concurrent index build on the usage rollups |
+| `20270101210200_accounting_scope_usage_totals` | One read function |
+
+The concurrent builds do not block the reporting worker or inference. A build waits
+for the database transactions that are older than it. Thus a long open transaction can
+use the time limit of the migration job. PostgreSQL then keeps an index that is not
+valid, and Prisma records a failed migration. To recover:
+
+1. Let the long transaction finish, or stop it.
+2. Remove the index that is not valid:
+
+   ```sql
+   SELECT indexrelid::regclass AS index_name FROM pg_index
+   WHERE indrelid = 'deltallm_accounting_usage_rollups_v2'::regclass AND NOT indisvalid;
+
+   DROP INDEX CONCURRENTLY IF EXISTS "deltallm_usage_rollups_v2_key_bucket_idx";
+   ```
+
+   Use `deltallm_usage_rollups_v2_user_bucket_idx` for the second migration.
+3. Mark only the failed migration as rolled back, then deploy again:
+
+   ```bash
+   uv run prisma migrate resolve --rolled-back 20270101210000_accounting_usage_rollup_key_index \
+     --schema prisma/schema.prisma
+   uv run prisma migrate deploy --schema prisma/schema.prisma
+   ```
+
+Do not deploy again before step 2. The build has an `IF NOT EXISTS` condition, and it
+would keep the index that is not valid.
 
 When `budget_notifications_enabled` is true, the existing notification worker
 checks accounting thresholds in pages of 32 organizations. Enable the existing
@@ -317,6 +376,8 @@ UUIDs and UUID-source fallback identities remain unchanged. Recovery keys use
 the native stable audit identity. Restart the upgraded compatibility worker; its
 blocked checkpoint retries normally. Do not reset a checkpoint just to clear this
 ID error, and do not run native and compatibility reporting for the same generation.
+If both processed one generation, balances stay correct, but the balance read of a busy
+scope with legacy spend rows can be slow and show **Unavailable**.
 The native replay command above is not a compatibility replay procedure. Keep
 existing compatibility spend and audit deduplication rows intact.
 

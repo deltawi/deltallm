@@ -5,14 +5,18 @@ import ConfirmDialog from '../ConfirmDialog';
 import KeyRevocationNotice from '../KeyRevocationNotice';
 import { ContentCard, IndexShell } from '../admin/shells';
 import ChipMenu, { MenuItem, MenuNote } from '../audit/ChipMenu';
+import KeyListError from '../api-keys/KeyListError';
+import UnknownSpendNotice from '../api-keys/UnknownSpendNotice';
 import { Skeleton } from '../usage/ReportBits';
 import DeveloperSetupDrawer from './DeveloperSetupDrawer';
 import KeySetupDrawer from './KeySetupDrawer';
-import { useApi } from '../../lib/hooks';
+import { useApi, useApiList } from '../../lib/hooks';
 import { keys, teams, type ApiKey, type TeamRecord } from '../../lib/api';
 import type { KeyRemovalResult } from '../../lib/api/keyRevocations';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
-import { CODING_AGENTS, codingAgentInfo, currentPeriodSpend, type CodingAgentId } from '../../lib/codingAgentSetup';
+import { budgetUsedPercent, countUnknownSpend, currentPeriodSpend, periodSpendTotal, SPEND_UNAVAILABLE_HELP } from '../../lib/apiKeySpend';
+import { useBalanceRefresh } from '../../lib/balanceRefresh';
+import { CODING_AGENTS, codingAgentInfo, type CodingAgentId } from '../../lib/codingAgentSetup';
 import { navSectionLabel } from '../../lib/navigation';
 
 const HEAD = 'whitespace-nowrap border-b border-gray-200 px-2.5 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-gray-500';
@@ -49,10 +53,12 @@ function AgentName({ agent }: { agent?: string | null }) {
   );
 }
 
-function TodayBar({ row, now }: { row: ApiKey; now: number }) {
-  const spend = currentPeriodSpend(row, now);
-  if (!row.max_budget) return <span className="text-gray-700">{money(spend)} <span className="text-gray-400">/ no limit</span></span>;
-  const pct = Math.min(100, (spend / row.max_budget) * 100);
+function TodayBar({ row, now, nativeBalances }: { row: ApiKey; now: number; nativeBalances?: boolean }) {
+  const spend = currentPeriodSpend(row, now, nativeBalances);
+  const limit = <span className="text-gray-400">/ {row.max_budget == null ? 'no limit' : `$${row.max_budget}`}</span>;
+  if (spend == null) return <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable {limit}</span>;
+  if (row.max_budget == null) return <span className="text-gray-700">{money(spend)} {limit}</span>;
+  const pct = budgetUsedPercent(spend, row.max_budget);
   const color = pct >= 100 ? 'bg-rose-500' : pct >= 80 ? 'bg-amber-500' : 'bg-brand-primary';
   return (
     <span className="flex items-center gap-2">
@@ -60,7 +66,7 @@ function TodayBar({ row, now }: { row: ApiKey; now: number }) {
         <span className={`block h-full rounded-full ${color}`} style={{ width: `${pct}%` }} />
       </span>
       <span className="text-gray-900">{money(spend)}</span>
-      <span className="text-gray-400">/ ${row.max_budget}</span>
+      {limit}
     </span>
   );
 }
@@ -91,21 +97,21 @@ export default function CodingAgentsAdmin() {
   const [revoking, setRevoking] = useState(false);
   const [revocation, setRevocation] = useState<KeyRemovalResult | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
-  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     const timer = window.setTimeout(() => setSearch(searchInput.trim()), 250);
     return () => window.clearTimeout(timer);
   }, [searchInput]);
 
-  const list = useApi(
-    (signal) => keys.list({ coding_agent: true, search: search || undefined, team_id: teamFilter?.team_id, limit: 200 }, signal),
-    [search, teamFilter?.team_id],
-  );
+  const teamId = teamFilter?.team_id;
+  const listQuery = useMemo(() => ({ coding_agent: true, search: search || undefined, team_id: teamId, limit: 200 }), [search, teamId]);
+  const list = useApiList(listQuery, keys.list);
   const teamList = useApi((signal) => teams.list({ limit: 500 }, signal), []);
   const teamOptions = useMemo(() => teamList.data?.data ?? [], [teamList.data]);
 
-  useEffect(() => setNow(Date.now()), [list.data]);
+  const nativeBalances = list.data?.native_balances;
+
+  const now = useBalanceRefresh(list);
 
   const rows = useMemo(
     () => (list.data?.data ?? []).filter((row) => !agentFilter || codingAgentInfo(row.coding_agent?.agent).id === agentFilter),
@@ -114,13 +120,18 @@ export default function CodingAgentsAdmin() {
   const totals = useMemo(() => {
     const active = rows.filter((row) => !row.expires || Date.parse(row.expires) > now);
     return {
-      spend: active.reduce((sum, row) => sum + currentPeriodSpend(row, now), 0),
-      budget: active.reduce((sum, row) => sum + (row.max_budget || 0), 0),
+      ...periodSpendTotal(active, now, nativeBalances),
+      active: active.length,
+      // A key without a budget has no limit, so the sum of the other budgets is not a limit for the total.
+      budget: active.some((row) => row.max_budget == null) ? null : active.reduce((sum, row) => sum + (row.max_budget ?? 0), 0),
       expiring: active.filter((row) => row.expires && Date.parse(row.expires) - now < WEEK_MS).length,
     };
-  }, [rows, now]);
+  }, [rows, now, nativeBalances]);
   const total = list.data?.pagination.total ?? null;
+  // The page reads only the first keys. The agent filter and the total use these keys.
+  const partial = list.data?.pagination.has_more ? `the first ${list.data.data.length} keys` : null;
   const filtered = Boolean(search || agentFilter || teamFilter);
+  const unknownSpendCount = list.error ? 0 : countUnknownSpend(rows, now, nativeBalances);
 
   const revoke = async () => {
     if (!revokeKey) return;
@@ -157,7 +168,11 @@ export default function CodingAgentsAdmin() {
       </ChipMenu>
       {rows.length > 0 ? (
         <span className="ml-auto text-xs text-gray-500">
-          Today <b className="font-semibold text-gray-900">{money(totals.spend)}</b> of {money(totals.budget)}
+          Today {totals.spend == null
+            ? <b className="font-semibold text-amber-700" title={SPEND_UNAVAILABLE_HELP}>unavailable</b>
+            : <>{totals.unknown > 0 ? 'at least ' : ''}<b className="font-semibold text-gray-900">{money(totals.spend)}</b></>}{totals.budget == null ? null : ` of ${money(totals.budget)}`}
+          {partial ? ` · ${totals.active} active in ${partial}` : null}
+          {totals.unknown > 0 ? <> · <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>{totals.unknown} without a spend value</span></> : null}
           {totals.expiring > 0 ? <> · <span className="text-amber-700">{totals.expiring} {totals.expiring === 1 ? 'key expires' : 'keys expire'} this week</span></> : null}
         </span>
       ) : null}
@@ -173,19 +188,27 @@ export default function CodingAgentsAdmin() {
       description="One key per developer, with a daily budget. Budgets reset at 00:00 UTC."
       action={<Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" aria-hidden="true" /> Set up a developer</Button>}
       toolbar={toolbar}
-      notice={pageError ? <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
+      notice={pageError || list.error || unknownSpendCount > 0 ? (
+        <div className="grid gap-3">
+          {pageError ? <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
+          {list.error ? <KeyListError error={list.error} stale={list.data != null} onRetry={list.refetch} /> : null}
+          {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={list.refetch} /> : null}
+        </div>
+      ) : null}
     >
       {revocation ? <div className="mb-4"><KeyRevocationNotice key={revocation.invalidation_id} result={revocation} /></div> : null}
-      <ContentCard>
+      {list.error && !list.data ? null : <ContentCard>
         {list.loading && !list.data ? (
           <div className="grid gap-3 p-4" aria-label="Loading coding agents">
             {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}
           </div>
-        ) : list.error ? (
-          <p role="alert" className="px-4 py-6 text-sm text-red-700">{list.error instanceof Error ? list.error.message : 'Could not load coding agents.'}</p>
         ) : rows.length === 0 ? (
           filtered
-            ? <p className="px-4 py-10 text-center text-sm text-gray-500">No coding agent matches these filters.</p>
+            ? (
+              <p className="px-4 py-10 text-center text-sm text-gray-500">
+                {partial ? `No coding agent matches these filters in ${partial}. Search by key name or select a team to read other keys.` : 'No coding agent matches these filters.'}
+              </p>
+            )
             : <EmptyState onCreate={() => setCreating(true)} />
         ) : (
           <>
@@ -212,7 +235,7 @@ export default function CodingAgentsAdmin() {
                         <td className={`${CELL} font-medium text-gray-900`} title={row.key_name || undefined}>{developerLabel(row)}</td>
                         <td className={`${CELL} text-gray-700`}><AgentName agent={row.coding_agent?.agent} /></td>
                         <td className={`${CELL} text-gray-700`}>{row.team_alias || row.team_id}</td>
-                        <td className={CELL}><TodayBar row={row} now={now} /></td>
+                        <td className={CELL}><TodayBar row={row} now={now} nativeBalances={nativeBalances} /></td>
                         <td className={`${CELL} hidden font-mono text-xs text-gray-600 xl:table-cell`} title={row.coding_agent?.main_model || undefined}>{row.coding_agent?.main_model || <span className="font-sans text-gray-400">Agent default</span>}</td>
                         <td className={`${CELL} ${expiry.tone}`}>{expiry.label}</td>
                         <td className={`${CELL} ${used.title ? 'text-gray-700' : 'text-gray-400'}`} title={used.title || undefined}>{used.label}</td>
@@ -237,7 +260,7 @@ export default function CodingAgentsAdmin() {
                       <span className="truncate font-medium text-gray-900">{developerLabel(row)}</span>
                       <span className="shrink-0 text-xs text-gray-600"><AgentName agent={row.coding_agent?.agent} /></span>
                     </div>
-                    <TodayBar row={row} now={now} />
+                    <TodayBar row={row} now={now} nativeBalances={nativeBalances} />
                     <div className="flex items-center justify-between gap-2 text-xs text-gray-500">
                       <span>{row.team_alias || row.team_id} · Expires <span className={expiry.tone}>{expiry.label}</span></span>
                       <span className="inline-flex gap-1">
@@ -251,7 +274,7 @@ export default function CodingAgentsAdmin() {
             </ul>
           </>
         )}
-      </ContentCard>
+      </ContentCard>}
       {rows.length > 0 ? (
         <p className="mt-3 text-xs text-gray-500">
           The daily budget stops the key for the rest of the day. The team and organization budgets still apply.
