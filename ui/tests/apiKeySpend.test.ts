@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { countUnknownSpend, currentPeriodSpend, nextBalanceRead, periodSpendTotal } from '../src/lib/apiKeySpend';
+import { countUnknownSpend, currentPeriodSpend, nextBalanceRead, periodEnds, periodSpendTotal } from '../src/lib/apiKeySpend';
 
 test('spend of an ended period shows as zero until the gateway resets it', () => {
   const now = Date.parse('2026-10-17T12:00:00Z');
@@ -29,6 +29,19 @@ test('a native balance is unknown after its period ends', () => {
   // An older API version does not tell which balance it returns.
   assert.equal(currentPeriodSpend(ended, now), null);
   assert.equal(nextBalanceRead([ended], now), 30_000);
+});
+
+test('a native balance ends at its own reset time, also when the duration is from an earlier read', () => {
+  const now = Date.parse('2026-10-17T23:59:00Z');
+  const reset = Date.parse('2026-10-18T00:00:00Z');
+  const edited = { spend: 0.6, budget_duration: null, budget_reset_at: '2026-10-18T00:00:00+00:00' };
+  assert.equal(currentPeriodSpend(edited, now, true), 0.6);
+  assert.equal(currentPeriodSpend(edited, reset, true), null);
+  assert.equal(nextBalanceRead([edited], now, true), 61_000);
+  assert.deepEqual(periodEnds([edited], now, true), [reset]);
+  // An old counter without a duration has no period.
+  assert.equal(currentPeriodSpend(edited, reset, false), 0.6);
+  assert.equal(nextBalanceRead([edited], now, false), null);
 });
 
 test('the next balance read follows the first period that ends', () => {

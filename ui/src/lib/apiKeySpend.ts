@@ -10,7 +10,15 @@ export function budgetUsedPercent(spend: number, maxBudget: number): number {
 
 type PeriodBalance = Pick<ApiKey, 'spend' | 'budget_duration' | 'budget_reset_at'>;
 
-const resetTime = (key: PeriodBalance) => (key.budget_duration && key.budget_reset_at ? Date.parse(key.budget_reset_at) : Number.NaN);
+/**
+ * End of the period of the spend, or NaN for no end.
+ *
+ * The reset time of a native balance comes from the read of its spend. The duration comes from an earlier
+ * read, so an edit between the two reads can make them different.
+ */
+const resetTime = (key: PeriodBalance, nativeBalances?: boolean) => (
+  key.budget_reset_at && (nativeBalances || key.budget_duration) ? Date.parse(key.budget_reset_at) : Number.NaN
+);
 
 /** Number of keys that a page shows without a spend. This includes a native balance of an ended period. */
 export function countUnknownSpend(rows: PeriodBalance[], now = Date.now(), nativeBalances?: boolean): number {
@@ -33,7 +41,7 @@ export function periodSpendTotal(rows: PeriodBalance[], now = Date.now(), native
  */
 export function currentPeriodSpend(key: PeriodBalance, now = Date.now(), nativeBalances?: boolean): number | null {
   if (key.spend == null) return null;
-  if (resetTime(key) <= now) return nativeBalances === false ? 0 : null;
+  if (resetTime(key, nativeBalances) <= now) return nativeBalances === false ? 0 : null;
   return Number(key.spend) || 0;
 }
 
@@ -42,14 +50,14 @@ const READ_AFTER_RESET_MS = 1_000;
 export const READ_ENDED_PERIOD_MS = 30_000;
 
 /** Times after now at which a budget period ends. */
-export function periodEnds(rows: PeriodBalance[], now = Date.now()): number[] {
-  return [...new Set(rows.map(resetTime))].filter((reset) => reset > now);
+export function periodEnds(rows: PeriodBalance[], now = Date.now(), nativeBalances?: boolean): number[] {
+  return [...new Set(rows.map((row) => resetTime(row, nativeBalances)))].filter((reset) => reset > now);
 }
 
 /** Delay until the balances must be read again because a budget period ends, or null for no read. */
 export function nextBalanceRead(rows: PeriodBalance[], now = Date.now(), nativeBalances?: boolean): number | null {
-  const delays = periodEnds(rows, now).map((reset) => reset - now + READ_AFTER_RESET_MS);
+  const delays = periodEnds(rows, now, nativeBalances).map((reset) => reset - now + READ_AFTER_RESET_MS);
   // The period ended before the response arrived, or the browser clock is ahead.
-  if (nativeBalances !== false && rows.some((row) => resetTime(row) <= now)) delays.push(READ_ENDED_PERIOD_MS);
+  if (nativeBalances !== false && rows.some((row) => resetTime(row, nativeBalances) <= now)) delays.push(READ_ENDED_PERIOD_MS);
   return delays.length > 0 ? Math.min(...delays) : null;
 }

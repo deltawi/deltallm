@@ -111,7 +111,7 @@ export default function ApiKeys() {
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
   const now = useBalanceRefresh(list);
   // A native balance is only for the period that it was read in.
-  const items = (result?.data ?? []).map((row) => (result?.native_balances === false ? row : { ...row, spend: currentPeriodSpend(row, now) }));
+  const items = (result?.data ?? []).map((row) => (result?.native_balances === false ? row : { ...row, spend: currentPeriodSpend(row, now, result?.native_balances) }));
   const pagination = result?.pagination;
   const { data: teamsResult } = useApi(() => teams.list({ limit: 500 }), []);
   const teamsList = useMemo<TeamOption[]>(

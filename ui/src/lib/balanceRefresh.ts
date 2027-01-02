@@ -44,7 +44,7 @@ export function useBalanceRefresh({ data: page, error, loading, refetchInBackgro
     const delay = nextBalanceRead(page.data, start, page.native_balances);
     nextRead.current = { at: delay == null ? null : start + delay, failures: 0 };
     // A timer can run one millisecond before the clock shows its time.
-    const cancelClocks = periodEnds(page.data, start).map((end) => runAt(end, () => setNow(Math.max(Date.now(), end))));
+    const cancelClocks = periodEnds(page.data, start, page.native_balances).map((end) => runAt(end, () => setNow(Math.max(Date.now(), end))));
     return () => cancelClocks.forEach((cancel) => cancel());
   }, [page]);
 

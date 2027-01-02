@@ -173,6 +173,23 @@ test('a failed automatic read keeps the last keys and says so', async (context) 
   }
 });
 
+test('a key with a changed budget duration does not keep the spend of its ended period', async (context) => {
+  const pass = controlClock(context);
+  for (const element of [...pages, <ApiKeys />]) {
+    const edited = { ...key('edited', 4.5, 10, 60_000), budget_duration: null };
+    let answer: () => Response | Promise<Response> = () => keyPage([edited, key('healthy', 7, 10)]);
+    await withKeyListPage(element, () => answer(), async () => {
+      assert.ok(pageText().includes('$4.50'));
+      const waiting = held();
+      answer = () => waiting.response;
+      await pass(61_000);
+      assert.ok(!pageText().includes('$4.50') && /unavailable \/ \$10/i.test(pageText()));
+      await waiting.release(keyPage([key('edited', 0.25, 10), key('healthy', 7, 10)]));
+      assert.ok(pageText().includes('$0.25'));
+    });
+  }
+});
+
 test('a denied read hides the keys and their actions, also during the next read', async (context) => {
   const pass = controlClock(context);
   for (const element of [...pages, <ApiKeys />]) {
@@ -185,7 +202,11 @@ test('a denied read hides the keys and their actions, also during the next read'
       answer = () => waiting.response;
       await click('Retry');
       assert.ok(!pageText().includes('$7.00') && button('Revoke') === undefined);
-      await waiting.release(keyPage([key('healthy', 7, 10)]));
+      // A temporary failure after that does not give access to the old keys again.
+      await waiting.release(unavailable());
+      assert.ok(pageText().includes('Could not load the API keys.') && !pageText().includes('$7.00') && button('Revoke') === undefined);
+      answer = () => keyPage([key('healthy', 7, 10)]);
+      await click('Retry');
       assert.ok(pageText().includes('$7.00') && !pageText().includes('Could not'));
     });
   }

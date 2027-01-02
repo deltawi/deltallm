@@ -1,5 +1,6 @@
 """Usage totals come from rollups, and one stuck budget does not hide other keys."""
 
+import asyncio
 import os
 from datetime import datetime
 from decimal import Decimal
@@ -16,7 +17,7 @@ from src.api.admin.endpoints import keys as keys_endpoints
 from src.billing.accounting.accounting_protocol import AccountingScope
 from src.billing.accounting.reporting.accounting_projection import AccountingProjectionWorker
 from src.billing.accounting.reporting.accounting_read_model_claims import READ_MODEL_PROJECTION
-from src.billing.budgets.budget import BudgetStateUnavailable
+from src.billing.budgets.budget import BudgetReadPeriod, BudgetStateUnavailable
 from src.db.accounting.accounting_budget_reads import AccountingBudgetReadRepository
 from tests.test_accounting_budget_period_postgres import cleanup, expire_policy
 from tests.test_accounting_budget_policy_history_postgres import owners
@@ -40,17 +41,17 @@ _GENERATION = 900_001
 
 
 async def _usage(db, scope, ids, periods, current):
-    rows = await db.query_raw(
-        "SELECT scope_id,spend::text AS spend FROM deltallm_accounting_scope_usage("
-        "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],"
-        "array_replace($4::text[],'',NULL)::timestamptz[],$5::boolean[])",
-        scope,
-        ids,
-        [start or "" for start, _ in periods],
-        [end or "" for _, end in periods],
-        current,
+    """Read the totals in the same way as a balance read."""
+
+    pending = {
+        scope_id: BudgetReadPeriod(
+            *(limit and datetime.fromisoformat(limit) for limit in period), legacy_current
+        )
+        for scope_id, period, legacy_current in zip(ids, periods, current, strict=True)
+    }
+    return await AccountingBudgetReadRepository(db)._totals(
+        AccountingScope(scope), pending, expires_at=asyncio.get_running_loop().time() + 2
     )
-    return {row["scope_id"]: Decimal(row["spend"]) for row in rows}
 
 
 async def _checkpoint(db, projection, generation=_GENERATION, updated_at=None):
@@ -64,11 +65,12 @@ async def _checkpoint(db, projection, generation=_GENERATION, updated_at=None):
     )
 
 
-async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
+async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True, legacy=True):
     """Add facts for 70 days, their rollups, and older legacy rows without a fact.
 
     ``copied`` also adds some of the facts to the legacy log, more legacy rows without
-    a fact at the same times, and the checkpoints of the two projectors.
+    a fact at the same times, and the checkpoints of the two projectors. Without
+    ``legacy`` there are no legacy rows.
     """
 
     await db.execute_raw(
@@ -105,9 +107,10 @@ async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
         "WHERE $2 AND api_key='key:'||$1 AND split_part(event_id,':',2)::integer%25=0 "
         "UNION ALL SELECT 'old:'||$1||i,'r','completion','key:'||$1,'user:'||$1,'team:'||$1,"
         "'org:'||$1,'m',3,TIMESTAMP '2026-03-01'-i*interval '9 days',TIMESTAMP '2026-03-01' "
-        "FROM generate_series(CASE WHEN $2 THEN 0 ELSE 8 END,40) i",
+        "FROM generate_series(CASE WHEN $2 THEN 0 ELSE 8 END,$3::integer) i",
         tag,
         copied,
+        40 if legacy else 0,
     )
     if copied:
         # The time of a charge comes from its caller. It can be later than the copy.
@@ -251,59 +254,46 @@ async def test_native_generation_reads_no_copied_charges(accounting_db, checkpoi
 
 
 @pytest.mark.parametrize("scope", list(_COLUMNS))
-@pytest.mark.parametrize(
-    ("facts", "period", "copied_generation", "lookups", "legacy_entries", "fact_entries"),
-    [
-        # Few legacy rows. The count and the lookups read each of them one time.
-        pytest.param(540, None, _GENERATION, 33, 33 + 33, 0, id="later-native-traffic"),
-        # More legacy rows than one quarter of the facts. The count stops after one row
-        # more than that, and the read uses each fact one time.
-        pytest.param(40, None, _GENERATION, 40, 11, 40, id="equal-sets"),
-        pytest.param(40, None, _GENERATION - 1, 0, 11, 40, id="equal-sets-later-facts"),
-        pytest.param(3, None, _GENERATION, 3, 1, 3, id="long-legacy-history"),
-        pytest.param(0, None, _GENERATION, 0, 1, 0, id="no-facts"),
-        # No rollup is for a part of one day.
-        pytest.param(300, _INSIDE_ONE_DAY, _GENERATION, 300, 1, 300, id="busy-hours"),
-        pytest.param(300, _INSIDE_ONE_DAY, _GENERATION - 1, 0, 1, 300, id="busy-hours-later-facts"),
-    ],
-)
-async def test_copied_charges_do_not_read_a_long_history_or_a_fact_two_times(
-    accounting_db, scope, facts, period, copied_generation, lookups, legacy_entries, fact_entries
-):
+@pytest.mark.parametrize("period", [(None, None), _INSIDE_ONE_DAY], ids=["lifetime", "busy-hours"])
+async def test_only_a_scope_with_legacy_rows_adds_up_its_facts(accounting_db, scope, period):
     clients, _ = accounting_db
     db = clients[0]
     tag = uuid4().hex
     prefix = scope.replace("api_key", "key").replace("organization", "org")
-    tags = [f"{tag}-{index}" for index in range(2)]
-    identities = [f"{prefix}:{item}" for item in tags]
     counter = (
-        "SELECT sum(pg_stat_get_xact_numscans(indexrelid)) FILTER (WHERE indisprimary)::integer "
-        "AS lookups,sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
-        "'deltallm_spendlog_events'::regclass)::integer AS legacy_entries,"
+        "SELECT sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
+        "'deltallm_accounting_usage_facts_v2'::regclass)::integer AS facts,"
         "sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
-        "'deltallm_accounting_usage_facts_v2'::regclass)::integer AS fact_entries FROM pg_index "
-        "WHERE indrelid IN ('deltallm_accounting_usage_facts_v2'::regclass,"
-        "'deltallm_spendlog_events'::regclass)"
+        "'deltallm_accounting_usage_rollups_v2'::regclass)::integer AS rollups,"
+        "sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
+        "'deltallm_spendlog_events'::regclass)::integer AS legacy FROM pg_index"
     )
     try:
-        # Each scope has 33 legacy rows, and none of them is a copy.
-        for item in tags:
-            await _seed_usage(db, item, facts=facts, minutes=1 if period else 187, copied=False)
+        # Both keys have 300 facts in one day. Only the old key has legacy rows, and
+        # none of them is a copy.
+        for name in ("old", "new"):
+            await _seed_usage(
+                db, f"{tag}-{name}", facts=300, minutes=1, copied=False, legacy=name == "old"
+            )
         for projection in (_COMPATIBILITY, READ_MODEL_PROJECTION):
-            await _checkpoint(db, projection, copied_generation)
-        async with db.tx() as tx:
-            before = (await tx.query_raw(counter))[0]
-            totals = await _usage(tx, scope, identities, [period or (None, None)] * 2, [True] * 2)
-            after = (await tx.query_raw(counter))[0]
-        assert totals == dict.fromkeys(identities, Decimal(facts * (facts + 1) // 2) / 1_000_000)
-        assert {key: after[key] - before[key] for key in before} == {
-            "lookups": 2 * lookups,
-            "legacy_entries": 2 * legacy_entries,
-            "fact_entries": 2 * fact_entries,
-        }
+            await _checkpoint(db, projection)
+        reads = {}
+        for name in ("old", "new"):
+            identity = f"{prefix}:{tag}-{name}"
+            async with db.tx() as tx:
+                before = (await tx.query_raw(counter))[0]
+                totals = await _usage(tx, scope, [identity], [period], [True])
+                after = (await tx.query_raw(counter))[0]
+            assert totals == {identity: Decimal(300 * 301 // 2) / 1_000_000}
+            reads[name] = {key: after[key] - before[key] for key in before}
+        assert reads["old"]["rollups"] == 0
+        # A scope with no legacy row has no copies, so it uses the rollups.
+        assert reads["new"]["legacy"] == 0
+        assert (reads["new"]["rollups"] > 0) == (period[0] is None)
+        assert reads["new"]["facts"] == (0 if period[0] is None else 300)
     finally:
-        for item in tags:
-            await _remove_usage(db, item)
+        for name in ("old", "new"):
+            await _remove_usage(db, f"{tag}-{name}")
 
 
 async def _fact_index_blocks(db, read):
@@ -391,7 +381,16 @@ _OPEN = (None, None)
 async def test_invalid_usage_page_is_rejected(accounting_db, scope, ids, periods, current):
     clients, _ = accounting_db
     with pytest.raises(RawQueryError, match="accounting_scope_usage_page"):
-        await _usage(clients[0], scope, ids, periods, current)
+        await clients[0].query_raw(
+            "SELECT scope_id FROM deltallm_accounting_scope_usage("
+            "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],"
+            "array_replace($4::text[],'',NULL)::timestamptz[],$5::boolean[])",
+            scope,
+            ids,
+            [start or "" for start, _ in periods],
+            [end or "" for _, end in periods],
+            current,
+        )
 
 
 async def _list_keys(

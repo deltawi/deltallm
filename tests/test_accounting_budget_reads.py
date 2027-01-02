@@ -94,6 +94,36 @@ async def test_projected_charges_are_excluded_only_when_legacy_period_is_current
     assert db.query_raw.await_count == 2
 
 
+@pytest.mark.parametrize(
+    ("facts", "expected"),
+    [
+        ([{"scope_id": "copied", "spend": "0.4"}], Decimal("2.5")),
+        ([{"scope_id": "copied", "spend": "NaN"}], BalanceUnavailableReason.INVALID),
+        (RuntimeError("timeout"), BalanceUnavailableReason.DATABASE),
+    ],
+)
+async def test_scope_with_copied_charges_reads_its_facts(facts, expected):
+    db = SimpleNamespace(
+        query_raw=AsyncMock(
+            side_effect=[
+                [entity(scope_id="copied"), entity(scope_id="native")],
+                [{"scope_id": "copied", "spend": None}, {"scope_id": "native", "spend": "0.6"}],
+                facts,
+            ]
+        )
+    )
+    page = await AccountingBudgetReadRepository(db).read_page(
+        AccountingScope.TEAM, ["copied", "native"]
+    )
+    # A failed read of the facts does not hide the scope that has a rollup total.
+    assert page.balances["native"].spend == Decimal("2.7")
+    balance = page.balances.get("copied")
+    assert (balance.spend if balance else page.unavailable["copied"]) == expected
+    query, identities, starts, ends, current = db.query_raw.await_args_list[2].args
+    assert "f.team_id=wanted.scope_id" in query
+    assert (identities, starts, ends, current) == (["copied"], [""], [""], [True])
+
+
 async def test_finite_scope_reads_only_current_authority_and_reset_date():
     end = datetime(2026, 11, 1, tzinfo=UTC)
     db = SimpleNamespace(

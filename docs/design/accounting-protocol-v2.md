@@ -297,28 +297,15 @@ the function. Only the index that starts with this column gives that order. Thus
 traffic of one tenant does not increase the read of another tenant.
 
 A current legacy balance already contains the charges that the compatibility projector
-copied to the legacy log. The function subtracts those facts. Each projector makes
-checkpoints for a generation before it writes. Thus only a generation with the
-checkpoints of both projectors can have a copied fact. The function compares only event
-IDs. For a charge without a start time, the compatibility projector uses its own clock
-and the native projector uses the end time, so the two times can differ by days.
-
-The rollups give the number of facts in the complete UTC days or months. The count of
-the legacy rows of the scope stops when it is larger than one quarter of that number.
-The result selects the method:
-
-| Legacy rows of the scope | Method |
-| --- | --- |
-| Not more than one quarter of the facts | The rollup total, less the copied facts. There is one lookup for each legacy row. |
-| More than one quarter of the facts | One read of the facts of the period. There is one lookup for each fact, and the function adds up the facts that have no copy. |
-
-The second method reads no rollups for the total, and it reads each fact one time. The
-previous read did the same work for each scope, but it did the lookups in the order of the
-charges. The function does the lookups in the order of the event IDs, so they use each
-index page one time. A scope with many hundred thousand facts and many legacy rows can
-still pass the read time limit. A native charge adds no legacy row, so later native
-traffic moves a scope to the first method. A database that always used native execution
-reads no legacy rows. Do not delete projection checkpoints.
+copied to the legacy log. Each projector makes checkpoints for a generation before it
+writes. Thus only a generation with the checkpoints of both projectors can have a copied
+charge. Operators must not run native and compatibility reporting for the same
+generation, but the read must stay correct if they did. Rollups do not show which charges
+have a copy. In such a database, the function returns a null total for a scope that has a
+legacy row and a current legacy balance. The balance read then adds up the facts of that
+scope, and uses one lookup by event ID for each fact. This is the previous read, so it
+can pass the read time limit for a busy scope. All other scopes use the rollups, and the key
+list keeps their balances when that read fails. Do not delete projection checkpoints.
 
 The function needs a key index and a user index on the rollups. Organizations and
 teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
@@ -334,29 +321,12 @@ than 0.4 MB. A full rewrite of all rollup rows took 0.02 ms more for each row. T
 reporting worker does these writes, not the inference path. There is no new usage-fact
 index and no per-request counter write.
 
-These local reads were in a generation that both projectors processed, after a vacuum:
-
-| Scopes, and rows for each scope | Previous read | Function |
-| --- | --- | --- |
-| Two keys: 450,000 facts in one hour, 360,000 legacy rows, 90,000 copies | 4,100 ms | 2,400 ms |
-| Two keys: 300,000 facts, 1,190,000 legacy rows, 90,000 copies | 4,100 ms | 2,100 ms |
-| Two keys: 300,000 facts, 75,000 legacy rows, 37,500 copies | 4,100 ms | 950 ms |
-| Two keys: 200,000 facts in one hour, all of them copies | 2,200 ms | 1,100 ms |
-
-These reads were before a vacuum:
-
-| Scopes, and rows for each scope | Previous read | Function |
-| --- | --- | --- |
-| Two keys: 360,000 facts, 350,000 legacy rows, all of them copies | 4,100 ms | 4,500 ms |
-| One key: 600,000 facts of a later generation, 1,500,000 legacy rows | not measured | 450 ms |
-| One key: one fact, 1,000,000 legacy rows | not measured | 2 ms |
-| 128 organizations: 10 facts, 20,000 legacy rows | not measured | 7 ms |
-
-In 24 more local data sets, the function used 0.8 to 1.0 times the time of the previous
-read. They had 50,000 facts for each key, 0.3 to 4 times that number of legacy rows, start
-times in and out of insertion order, and tables before and after a vacuum. Before a vacuum,
-each lookup of a copied charge also reads its table row, so the order of the event IDs gives
-no advantage.
+The rollups have one row for each combination of owner, key, model, status and shard in a
+bucket. An organization with many keys and few requests for each key can have almost as
+many rollup rows as facts. In a local test, two organizations had 9,000 keys, 450,000 facts
+and 372,000 month rollup rows each. A lifetime read decreased from approximately 1,000 ms
+to 140 ms. With a current legacy balance, the previous read also used one lookup for each
+fact. That read decreased from approximately 5,300 ms to 150 ms.
 
 Deploy these additive migrations before the application update. Old application
 versions also receive the database fence and funded-grant scope data. Rollback

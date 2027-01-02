@@ -376,6 +376,8 @@ UUIDs and UUID-source fallback identities remain unchanged. Recovery keys use
 the native stable audit identity. Restart the upgraded compatibility worker; its
 blocked checkpoint retries normally. Do not reset a checkpoint just to clear this
 ID error, and do not run native and compatibility reporting for the same generation.
+If both processed one generation, balances stay correct, but the balance read of a busy
+scope with legacy spend rows can be slow and show **Unavailable**.
 The native replay command above is not a compatibility replay procedure. Keep
 existing compatibility spend and audit deduplication rows intact.
 

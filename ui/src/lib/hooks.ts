@@ -2,10 +2,13 @@ import { ApiError } from './api/transport';
 import { useSessionPrincipal } from './authContext';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+const isDenied = (error: unknown) => error instanceof ApiError && (error.status === 401 || error.status === 403);
+
 /**
  * The fetcher gets `background` for a read that a timer started, so that the read does not count as user activity.
  *
  * A retry clears `error`. It does not clear `lastError`, because `data` is old until a new response arrives.
+ * After the server denies access, `lastError` keeps that error, also when a later read fails in a different way.
  */
 export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) => Promise<T>, deps: unknown[]) {
   const principal = useSessionPrincipal();
@@ -61,7 +64,7 @@ export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) =>
           || controller.signal.aborted
         ) return;
         setError(err);
-        setLastError(err);
+        setLastError((last: unknown) => (isDenied(last) ? last : err));
       })
       .finally(() => {
         if (requestId !== requestIdRef.current || !mountedRef.current) return;
@@ -85,15 +88,14 @@ export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) =>
  * filters do not change.
  *
  * After a temporary failure, `data` keeps the last values, and `error` stays until new values replace them.
- * After the server denies access, there is no `data`.
+ * After the server denies access, there is no `data` until a read succeeds.
  */
 export function useApiList<Q, T>(query: Q, read: (query: Q, signal: AbortSignal, background: boolean) => Promise<T>) {
   const { data: loaded, loading, error: readError, lastError, refetch, refetchInBackground } = useApi(
     async (signal, background) => ({ query, page: await read(query, signal, background) }),
     [query],
   );
-  const denied = lastError instanceof ApiError && (lastError.status === 401 || lastError.status === 403);
-  const data = loaded?.query === query && !denied ? loaded.page : null;
+  const data = loaded?.query === query && !isDenied(lastError) ? loaded.page : null;
   const error = data ? lastError : readError;
   return { data, error, loading: loading || (!data && !error), refetch, refetchInBackground };
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -21,11 +22,16 @@ from src.db.accounting.accounting_calls import (
     AccountingQueryClient,
 )
 
+# The table and identity of each scope, and its column in the usage facts.
 _SOURCES = {
-    AccountingScope.API_KEY: ("deltallm_verificationtoken", "token"),
-    AccountingScope.USER: ("deltallm_usertable", "user_id"),
-    AccountingScope.TEAM: ("deltallm_teamtable", "team_id"),
-    AccountingScope.ORGANIZATION: ("deltallm_organizationtable", "organization_id"),
+    AccountingScope.API_KEY: ("deltallm_verificationtoken", "token", "api_key"),
+    AccountingScope.USER: ("deltallm_usertable", "user_id", "user_id"),
+    AccountingScope.TEAM: ("deltallm_teamtable", "team_id", "team_id"),
+    AccountingScope.ORGANIZATION: (
+        "deltallm_organizationtable",
+        "organization_id",
+        "organization_id",
+    ),
 }
 
 
@@ -87,7 +93,7 @@ class AccountingBudgetPage:
 
 
 class AccountingBudgetReadRepository:
-    """Read at most 500 authorized entities in two bounded control-pool calls.
+    """Read at most 500 authorized entities in two or three bounded control-pool calls.
 
     Finite budgets use committed window balances. Unlimited and soft-only
     scopes use projected usage plus the retained legacy period balance.
@@ -165,25 +171,20 @@ class AccountingBudgetReadRepository:
                 del balances[scope_id]
                 unavailable[scope_id] = BalanceUnavailableReason.NOT_READ
         elif pending:
-            failure: BalanceUnavailableReason | None = None
-            totals: dict[str, Decimal] = {}
-            try:
-                totals = await self._totals(scope, pending, expires_at=expires_at)
-            except BudgetStateUnavailable:
-                failure = BalanceUnavailableReason.DATABASE
-            for scope_id in pending:
+            totals = await self._totals(scope, pending, expires_at=expires_at)
+            for scope_id, total in totals.items():
                 # A base without its projected usage is not a balance.
                 base = balances.pop(scope_id)
-                if scope_id in totals:
-                    balances[scope_id] = replace(base, spend=base.spend + totals[scope_id])
+                if isinstance(total, BalanceUnavailableReason):
+                    unavailable[scope_id] = total
                 else:
-                    unavailable[scope_id] = failure or BalanceUnavailableReason.INVALID
+                    balances[scope_id] = replace(base, spend=base.spend + total)
         return AccountingBudgetPage(balances, unavailable)
 
     async def _entities(
         self, scope: AccountingScope, scope_ids: Sequence[str], *, expires_at: float
     ) -> dict[str, Mapping[str, object]]:
-        table, identity = _SOURCES[scope]
+        table, identity, _ = _SOURCES[scope]
         soft_column = "e.soft_budget" if scope is AccountingScope.ORGANIZATION else "NULL"
         rows = await self._query(
             f"""
@@ -217,9 +218,31 @@ class AccountingBudgetReadRepository:
         pending: Mapping[str, BudgetReadPeriod],
         *,
         expires_at: float,
-    ) -> dict[str, Decimal]:
+    ) -> dict[str, Decimal | BalanceUnavailableReason]:
+        """Read the projected usage of each scope, or the reason that it is unknown."""
+
+        totals: dict[str, Decimal | BalanceUnavailableReason] = dict.fromkeys(
+            pending, BalanceUnavailableReason.DATABASE
+        )
+        # A failed read of the facts does not remove the totals from the rollups.
+        with suppress(BudgetStateUnavailable):
+            rollups = await self._rollup_totals(scope, pending, expires_at=expires_at)
+            totals |= {key: total for key, total in rollups.items() if total is not None}
+            copied = {key: pending[key] for key, total in rollups.items() if total is None}
+            if copied:
+                totals |= await self._fact_totals(scope, copied, expires_at=expires_at)
+        return totals
+
+    async def _rollup_totals(
+        self,
+        scope: AccountingScope,
+        pending: Mapping[str, BudgetReadPeriod],
+        *,
+        expires_at: float,
+    ) -> dict[str, Decimal | BalanceUnavailableReason | None]:
+        """Read usage from rollups. A scope that can have copied charges gets ``None``."""
+
         rows = await self._query(
-            # The function reads rollups, so the cost does not increase with each request.
             "SELECT scope_id,spend::text AS spend FROM deltallm_accounting_scope_usage("
             "$1,$2::text[],array_replace($3::text[],'',NULL)::timestamptz[],"
             "array_replace($4::text[],'',NULL)::timestamptz[],$5::boolean[])",
@@ -230,13 +253,49 @@ class AccountingBudgetReadRepository:
             [period.legacy_current for period in pending.values()],
             expires_at=expires_at,
         )
-        totals: dict[str, Decimal] = {}
-        for scope_id, row in _by_scope(rows, pending).items():
-            try:
-                totals[scope_id] = _money(row["spend"])
-            except BudgetStateUnavailable:
-                continue
-        return totals
+        return {
+            scope_id: None if row["spend"] is None else _total(row)
+            for scope_id, row in _by_scope(rows, pending).items()
+        }
+
+    async def _fact_totals(
+        self,
+        scope: AccountingScope,
+        copied: Mapping[str, BudgetReadPeriod],
+        *,
+        expires_at: float,
+    ) -> dict[str, Decimal | BalanceUnavailableReason]:
+        """Add up each usage fact that the legacy balance does not contain.
+
+        Only a generation that both projectors processed needs this read, and the
+        accounting guide does not permit that operation. The cost increases with
+        each request of the scope.
+        """
+
+        rows = await self._query(
+            # The OR prevents a join with the full legacy log. Each fact then uses one
+            # lookup by its event ID.
+            f"""
+            SELECT wanted.scope_id,COALESCE(sum(f.spend_exact),0)::text AS spend
+            FROM unnest($1::text[],array_replace($2::text[],'',NULL)::timestamptz[],
+                array_replace($3::text[],'',NULL)::timestamptz[],$4::boolean[])
+                wanted(scope_id,starts_at,ends_at,legacy_current)
+            LEFT JOIN deltallm_accounting_usage_facts_v2 f
+              ON f.{_SOURCES[scope][2]}=wanted.scope_id
+             AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+             AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+             AND (NOT wanted.legacy_current OR NOT EXISTS (
+                 SELECT 1 FROM deltallm_spendlog_events legacy WHERE legacy.id=f.event_id
+             ))
+            GROUP BY wanted.scope_id
+            """,
+            list(copied),
+            [_open_or_iso(period.starts_at) for period in copied.values()],
+            [_open_or_iso(period.ends_at) for period in copied.values()],
+            [period.legacy_current for period in copied.values()],
+            expires_at=expires_at,
+        )
+        return {scope_id: _total(row) for scope_id, row in _by_scope(rows, copied).items()}
 
     async def _query(
         self, query: str, *parameters: object, expires_at: float
@@ -256,6 +315,13 @@ def _by_scope(
     if len(result) != len(rows) or not result.keys() <= set(expected):
         raise BudgetStateUnavailable()
     return result
+
+
+def _total(row: Mapping[str, object]) -> Decimal | BalanceUnavailableReason:
+    try:
+        return _money(row["spend"])
+    except BudgetStateUnavailable:
+        return BalanceUnavailableReason.INVALID
 
 
 def _open_or_iso(value: datetime | None) -> str:
