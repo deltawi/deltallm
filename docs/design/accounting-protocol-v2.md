@@ -347,7 +347,7 @@ These reads were before a vacuum:
 
 | Scopes, and rows for each scope | Previous read | Function |
 | --- | --- | --- |
-| Two keys: 360,000 facts, 350,000 legacy rows, all of them copies | 4,100 ms | 4,400 ms |
+| Two keys: 360,000 facts, 350,000 legacy rows, all of them copies | 4,100 ms | 4,500 ms |
 | One key: 600,000 facts of a later generation, 1,500,000 legacy rows | not measured | 450 ms |
 | One key: one fact, 1,000,000 legacy rows | not measured | 2 ms |
 | 128 organizations: 10 facts, 20,000 legacy rows | not measured | 7 ms |
