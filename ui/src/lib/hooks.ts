@@ -1,12 +1,18 @@
+import { ApiError } from './api/transport';
 import { useSessionPrincipal } from './authContext';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-/** The fetcher gets `background` for a read that a timer started, so that the read does not count as user activity. */
+/**
+ * The fetcher gets `background` for a read that a timer started, so that the read does not count as user activity.
+ *
+ * A retry clears `error`. It does not clear `lastError`, because `data` is old until a new response arrives.
+ */
 export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) => Promise<T>, deps: unknown[]) {
   const principal = useSessionPrincipal();
   const dataPrincipal = useRef(principal);
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const [lastError, setLastError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
   const mountedRef = useRef(true);
@@ -46,6 +52,7 @@ export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) =>
         if (controller.signal.aborted) return;
         dataPrincipal.current = principal;
         setData(res);
+        setLastError(null);
       })
       .catch((err) => {
         if (
@@ -54,6 +61,7 @@ export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) =>
           || controller.signal.aborted
         ) return;
         setError(err);
+        setLastError(err);
       })
       .finally(() => {
         if (requestId !== requestIdRef.current || !mountedRef.current) return;
@@ -66,7 +74,7 @@ export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) =>
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, stableDeps);
 
-  return { data: dataPrincipal.current === principal ? data : null, error, loading, refetch, refetchInBackground };
+  return { data: dataPrincipal.current === principal ? data : null, error, lastError, loading, refetch, refetchInBackground };
 }
 
 /**
@@ -75,12 +83,17 @@ export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) =>
  * useApi keeps the last successful response. After a filter change, those rows are wrong until the new
  * response arrives, and also after a failure and during its retry. Keep the same query object while the
  * filters do not change.
+ *
+ * After a temporary failure, `data` keeps the last values, and `error` stays until new values replace them.
+ * After the server denies access, there is no `data`.
  */
 export function useApiList<Q, T>(query: Q, read: (query: Q, signal: AbortSignal, background: boolean) => Promise<T>) {
-  const { data: loaded, loading, error, refetch, refetchInBackground } = useApi(
+  const { data: loaded, loading, error: readError, lastError, refetch, refetchInBackground } = useApi(
     async (signal, background) => ({ query, page: await read(query, signal, background) }),
     [query],
   );
-  const data = loaded?.query === query ? loaded.page : null;
+  const denied = lastError instanceof ApiError && (lastError.status === 401 || lastError.status === 403);
+  const data = loaded?.query === query && !denied ? loaded.page : null;
+  const error = data ? lastError : readError;
   return { data, error, loading: loading || (!data && !error), refetch, refetchInBackground };
 }

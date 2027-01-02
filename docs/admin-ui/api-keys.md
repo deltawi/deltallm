@@ -103,7 +103,7 @@ The **Budget** column shows **Unavailable** when the gateway cannot read the spe
 
 With native accounting, a spend is only for its budget period. When the period ends, an open page shows **Unavailable** for that key until it reads the spend of the new period. It does this automatically while the browser tab is visible. If that read fails, the page tries again after 30 seconds, and then with longer intervals of up to five minutes. If the response still contains the ended period, the page reads the list again after 30 seconds. There is no automatic read for a key that shows **Unavailable** and has no reset time. Select **Retry** for such a key.
 
-If the full list does not load, the page shows the error and a **Retry** button. If only a later read fails, the page keeps the last values and says so. An empty list without an error means that no key matches the view.
+If the full list does not load, the page shows the error and a **Retry** button. If only a later read fails, the page keeps the last values and says so. If the server denies the read, the page hides the keys. An empty list without an error means that no key matches the view.
 
 ## Last used
 

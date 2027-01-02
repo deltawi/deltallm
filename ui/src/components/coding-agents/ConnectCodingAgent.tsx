@@ -11,7 +11,7 @@ import KeySetupDrawer from './KeySetupDrawer';
 import { FIELD } from './fieldClass';
 import { Field, MoneyInput } from './fields';
 import { useKeyFirstUse } from './useKeyFirstUse';
-import { useApi } from '../../lib/hooks';
+import { useApi, useApiList } from '../../lib/hooks';
 import { useAuth } from '../../lib/auth';
 import { keys, teams, type ApiKey } from '../../lib/api';
 import { keyLastUsedDisplay } from '../../lib/apiKeyLastUsed';
@@ -35,6 +35,8 @@ const AGENT_HINTS: Record<CodingAgentId, string> = {
   opencode: 'Open source CLI',
   other: 'Any OpenAI or Anthropic client',
 };
+
+const MY_KEYS = { coding_agent: true, my_keys: true, limit: 100 };
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -98,7 +100,7 @@ export default function ConnectCodingAgent() {
   const smallModel = useMemo(() => defaultSmallModel(agent, models, mainModel), [agent, models, mainModel]);
   useEffect(() => setMainModel(defaultAgentModels(agent, models).main), [agent, models]);
 
-  const myKeys = useApi((signal, background) => keys.list({ coding_agent: true, my_keys: true, limit: 100 }, signal, background), []);
+  const myKeys = useApiList(MY_KEYS, keys.list);
   const now = useBalanceRefresh(myKeys);
 
   const create = async () => {

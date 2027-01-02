@@ -63,7 +63,7 @@ The key budget resets every day at 00:00 UTC. When the key spends its daily budg
 
 **Today** on the page shows the spend since the last reset. An open page reads the spend again immediately after the reset, or when its browser tab is visible again. Without native accounting, the page shows $0.00 after 00:00 UTC, before the next request resets the stored value.
 
-If the gateway cannot read the spend of a key, the page shows **Unavailable** for that key. The total then shows **at least** before the known spend, and how many keys have no spend value. Select **Retry** in the message to read the spend again. With native accounting, a key also shows **Unavailable** after 00:00 UTC until the page reads the spend of the new day. If a read fails, the page shows the error and keeps the keys with their last values.
+If the gateway cannot read the spend of a key, the page shows **Unavailable** for that key. The total then shows **at least** before the known spend, and how many keys have no spend value. Select **Retry** in the message to read the spend again. With native accounting, a key also shows **Unavailable** after 00:00 UTC until the page reads the spend of the new day. If a read fails, the page shows the error and keeps the keys with their last values. If the server denies the read, the page hides the keys.
 
 The total is for the active keys that match the filters. It shows the sum of their budgets only when each of these keys has a budget.
 

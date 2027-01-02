@@ -136,6 +136,7 @@ async def test_rollup_total_equals_the_sum_of_every_fact(accounting_db, scope):
     identity = f"{scope.replace('api_key', 'key').replace('organization', 'org')}:{tag}"
     periods = [
         (None, None),
+        ("2026-01-20T12:00:00+00:00", "2026-03-11T08:00:00+00:00"),  # most facts
         ("2026-02-03T00:00:00+00:00", "2026-02-10T00:00:00+00:00"),  # no partial day
         ("2026-02-03T13:45:10.000001+00:00", "2026-02-20T13:45:10.000001+00:00"),
         ("2026-02-03T01:30:00+03:00", "2026-03-03T01:30:00+03:00"),  # the previous UTC day
@@ -215,6 +216,7 @@ async def test_busy_tenant_does_not_increase_the_read_of_other_scopes(accounting
 
 
 _COMPATIBILITY = AccountingProjectionWorker.PROJECTION_NAME
+_INSIDE_ONE_DAY = ("2026-03-11T10:00:00+00:00", "2026-03-11T18:00:00+00:00")
 
 
 @pytest.mark.parametrize(
@@ -250,22 +252,23 @@ async def test_native_generation_reads_no_copied_charges(accounting_db, checkpoi
 
 @pytest.mark.parametrize("scope", list(_COLUMNS))
 @pytest.mark.parametrize(
-    ("facts", "copied_generation", "lookups", "legacy_entries"),
+    ("facts", "period", "copied_generation", "lookups", "legacy_entries", "fact_entries"),
     [
-        # Very few legacy rows. The count and the lookups read each of them one time.
-        pytest.param(540, _GENERATION, 33, 33 + 33, id="later-native-traffic"),
-        # More legacy rows than facts. The count stops after one row more than the facts.
-        pytest.param(32, _GENERATION, 32, 33, id="more-legacy-rows"),
-        pytest.param(3, _GENERATION, 3, 4, id="long-legacy-history"),
-        pytest.param(3, _GENERATION - 1, 0, 4, id="long-legacy-history-later-facts"),
-        pytest.param(0, _GENERATION, 0, 0, id="no-facts"),
-        # One hash join. It stops at the first legacy row when no fact can match.
-        pytest.param(40, _GENERATION, 0, 33 + 33, id="equal-sets"),
-        pytest.param(40, _GENERATION - 1, 0, 33 + 1, id="equal-sets-later-facts"),
+        # Few legacy rows. The count and the lookups read each of them one time.
+        pytest.param(540, None, _GENERATION, 33, 33 + 33, 0, id="later-native-traffic"),
+        # More legacy rows than one quarter of the facts. The count stops after one row
+        # more than that, and the read uses each fact one time.
+        pytest.param(40, None, _GENERATION, 40, 11, 40, id="equal-sets"),
+        pytest.param(40, None, _GENERATION - 1, 0, 11, 40, id="equal-sets-later-facts"),
+        pytest.param(3, None, _GENERATION, 3, 1, 3, id="long-legacy-history"),
+        pytest.param(0, None, _GENERATION, 0, 1, 0, id="no-facts"),
+        # No rollup is for a part of one day.
+        pytest.param(300, _INSIDE_ONE_DAY, _GENERATION, 300, 1, 300, id="busy-hours"),
+        pytest.param(300, _INSIDE_ONE_DAY, _GENERATION - 1, 0, 1, 300, id="busy-hours-later-facts"),
     ],
 )
-async def test_copied_charges_do_not_read_a_long_history_or_later_traffic(
-    accounting_db, scope, facts, copied_generation, lookups, legacy_entries
+async def test_copied_charges_do_not_read_a_long_history_or_a_fact_two_times(
+    accounting_db, scope, facts, period, copied_generation, lookups, legacy_entries, fact_entries
 ):
     clients, _ = accounting_db
     db = clients[0]
@@ -276,23 +279,28 @@ async def test_copied_charges_do_not_read_a_long_history_or_later_traffic(
     counter = (
         "SELECT sum(pg_stat_get_xact_numscans(indexrelid)) FILTER (WHERE indisprimary)::integer "
         "AS lookups,sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
-        "'deltallm_spendlog_events'::regclass)::integer AS legacy_entries FROM pg_index WHERE "
-        "indrelid IN ('deltallm_accounting_usage_facts_v2'::regclass,"
+        "'deltallm_spendlog_events'::regclass)::integer AS legacy_entries,"
+        "sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
+        "'deltallm_accounting_usage_facts_v2'::regclass)::integer AS fact_entries FROM pg_index "
+        "WHERE indrelid IN ('deltallm_accounting_usage_facts_v2'::regclass,"
         "'deltallm_spendlog_events'::regclass)"
     )
     try:
         # Each scope has 33 legacy rows, and none of them is a copy.
         for item in tags:
-            await _seed_usage(db, item, facts=facts, copied=False)
+            await _seed_usage(db, item, facts=facts, minutes=1 if period else 187, copied=False)
         for projection in (_COMPATIBILITY, READ_MODEL_PROJECTION):
             await _checkpoint(db, projection, copied_generation)
         async with db.tx() as tx:
             before = (await tx.query_raw(counter))[0]
-            totals = await _usage(tx, scope, identities, [(None, None)] * 2, [True] * 2)
+            totals = await _usage(tx, scope, identities, [period or (None, None)] * 2, [True] * 2)
             after = (await tx.query_raw(counter))[0]
         assert totals == dict.fromkeys(identities, Decimal(facts * (facts + 1) // 2) / 1_000_000)
-        assert after["lookups"] - before["lookups"] == 2 * lookups
-        assert after["legacy_entries"] - before["legacy_entries"] <= 2 * legacy_entries
+        assert {key: after[key] - before[key] for key in before} == {
+            "lookups": 2 * lookups,
+            "legacy_entries": 2 * legacy_entries,
+            "fact_entries": 2 * fact_entries,
+        }
     finally:
         for item in tags:
             await _remove_usage(db, item)

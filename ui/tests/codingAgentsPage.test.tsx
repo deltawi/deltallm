@@ -3,7 +3,7 @@ import test from 'node:test';
 import CodingAgentsAdmin from '../src/components/coding-agents/CodingAgentsAdmin';
 import ConnectCodingAgent from '../src/components/coding-agents/ConnectCodingAgent';
 import ApiKeys from '../src/pages/ApiKeys';
-import { button, click, controlClock, held, keyPage, pageText, unavailable, withKeyListPage } from './keyListPage';
+import { button, click, controlClock, held, json, keyPage, pageText, unavailable, withKeyListPage } from './keyListPage';
 
 const DAY_MS = 86_400_000;
 
@@ -153,7 +153,7 @@ test('a response of an older API version never shows an ended balance, and the p
 test('a failed automatic read keeps the last keys and says so', async (context) => {
   const pass = controlClock(context);
   for (const element of [...pages, <ApiKeys />]) {
-    let answer = () => keyPage([key('ends-soon', 4.5, 10, 60_000), key('healthy', 7, 10)]);
+    let answer: () => Response | Promise<Response> = () => keyPage([key('ends-soon', 4.5, 10, 60_000), key('healthy', 7, 10)]);
     await withKeyListPage(element, () => answer(), async () => {
       const controls = document.querySelectorAll('button').length;
       answer = unavailable;
@@ -162,9 +162,31 @@ test('a failed automatic read keeps the last keys and says so', async (context) 
       assert.ok(pageText().includes('$7.00') && !pageText().includes('$4.50') && /unavailable \/ \$10/i.test(pageText()));
       // The page keeps each control of the keys, and adds one Retry.
       assert.equal(document.querySelectorAll('button').length, controls + 1);
-      answer = () => keyPage([key('ends-soon', 0.25, 10), key('healthy', 7, 10)]);
-      await click('Retry');
+      // The next automatic read is slow. The page still shows the last values, so it still says so.
+      const waiting = held();
+      answer = () => waiting.response;
+      await pass(30_000);
+      assert.ok(pageText().includes('The list shows the last values.') && pageText().includes('$7.00'));
+      await waiting.release(keyPage([key('ends-soon', 0.25, 10), key('healthy', 7, 10)]));
       assert.ok(pageText().includes('$0.25') && !/Could not refresh|unavailable/i.test(pageText()));
+    });
+  }
+});
+
+test('a denied read hides the keys and their actions, also during the next read', async (context) => {
+  const pass = controlClock(context);
+  for (const element of [...pages, <ApiKeys />]) {
+    let answer: () => Response | Promise<Response> = () => keyPage([key('ends-soon', 4.5, 10, 60_000), key('healthy', 7, 10)]);
+    await withKeyListPage(element, () => answer(), async () => {
+      answer = () => json({ detail: 'Access denied' }, 403);
+      await pass(61_000);
+      assert.ok(pageText().includes('Could not load the API keys. Access denied') && !pageText().includes('$7.00'));
+      const waiting = held();
+      answer = () => waiting.response;
+      await click('Retry');
+      assert.ok(!pageText().includes('$7.00') && button('Revoke') === undefined);
+      await waiting.release(keyPage([key('healthy', 7, 10)]));
+      assert.ok(pageText().includes('$7.00') && !pageText().includes('Could not'));
     });
   }
 });
