@@ -140,7 +140,7 @@ The line gives the number of affected scopes for each reason. It contains no ide
 | --- | --- | --- |
 | `budget_window_missing` | A scope with a `max_budget` has no current budget window. A window with reserved money does not renew until its reservations settle. | Requests for that scope can also be refused. Find and resolve the operations that did not settle. Do not force counters to zero. |
 | `database_unavailable` | The read failed, was refused, or passed its two-second limit. | Find the last `Accounting database call failed: operation=budget_read` line of the same pod. Its `reason` and `sqlstate` give the cause. Equal failures write this line only once in an interval. |
-| `invalid_balance` | The scope does not exist now, or its stored budget policy or amount is not valid. | Read the scope again. If the reason stays, save its budget again. |
+| `invalid_balance` | The scope does not exist now, or its stored budget policy or amount is not valid. | Read the scope again. If the reason stays, examine its budget limit, duration and reset time. Save a valid budget to correct an invalid policy. If the committed amount of its budget window is not valid, a saved budget does not correct it, and the save can fail with `accounting_budget_policy_below_debits`. Compare the window with the usage facts of the scope, and arrange a verified repair of the amount. Do not set it to zero. |
 | `not_read` | The request stopped before it read this scope, because of an earlier failure. | Find the other reasons in the same line. |
 
 ### Usage total migrations

@@ -137,6 +137,38 @@ test('a timer read does not count as user activity, and a retry does', async (co
   }
 });
 
+test('a response of an older API version never shows an ended balance, and the page reads it again', async (context) => {
+  const pass = controlClock(context);
+  for (const element of [...pages, <ApiKeys />]) {
+    let answer = () => keyPage([key('daily', 4.5, 10, -1)], { native_balances: null });
+    await withKeyListPage(element, () => answer(), async () => {
+      assert.ok(/unavailable/i.test(pageText()) && !pageText().includes('$0.00') && !pageText().includes('$4.50'));
+      answer = () => keyPage([key('daily', 0.25, 10)]);
+      await pass(30_000);
+      assert.ok(pageText().includes('$0.25') && !/unavailable/i.test(pageText()));
+    });
+  }
+});
+
+test('a failed automatic read keeps the last keys and says so', async (context) => {
+  const pass = controlClock(context);
+  for (const element of [...pages, <ApiKeys />]) {
+    let answer = () => keyPage([key('ends-soon', 4.5, 10, 60_000), key('healthy', 7, 10)]);
+    await withKeyListPage(element, () => answer(), async () => {
+      const controls = document.querySelectorAll('button').length;
+      answer = unavailable;
+      await pass(61_000);
+      assert.match(pageText(), /Could not refresh the API keys\. The list shows the last values\. Budget balances are temporarily unavailable/);
+      assert.ok(pageText().includes('$7.00') && !pageText().includes('$4.50') && /unavailable \/ \$10/i.test(pageText()));
+      // The page keeps each control of the keys, and adds one Retry.
+      assert.equal(document.querySelectorAll('button').length, controls + 1);
+      answer = () => keyPage([key('ends-soon', 0.25, 10), key('healthy', 7, 10)]);
+      await click('Retry');
+      assert.ok(pageText().includes('$0.25') && !/Could not refresh|unavailable/i.test(pageText()));
+    });
+  }
+});
+
 test('a failed read shows the error and a retry, not an empty page', async () => {
   for (const element of pages) {
     let fail = true;

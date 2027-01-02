@@ -5,7 +5,7 @@ import { countUnknownSpend, currentPeriodSpend, nextBalanceRead, periodSpendTota
 test('spend of an ended period shows as zero until the gateway resets it', () => {
   const now = Date.parse('2026-10-17T12:00:00Z');
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-18T00:00:00+00:00' }, now), 4.5);
-  assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-17T00:00:00+00:00' }, now), 0);
+  assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: '1d', budget_reset_at: '2026-10-17T00:00:00+00:00' }, now, false), 0);
   assert.equal(currentPeriodSpend({ spend: 4.5, budget_duration: null, budget_reset_at: null }, now), 4.5);
   assert.equal(currentPeriodSpend({ spend: null, budget_duration: '1d', budget_reset_at: null }, now), null);
 
@@ -26,6 +26,9 @@ test('a native balance is unknown after its period ends', () => {
   assert.deepEqual(periodSpendTotal([ended], now, true), { spend: null, unknown: 1 });
   assert.equal(countUnknownSpend([ended, current], now, true), 1);
   assert.equal(countUnknownSpend([ended, current], now, false), 0);
+  // An older API version does not tell which balance it returns.
+  assert.equal(currentPeriodSpend(ended, now), null);
+  assert.equal(nextBalanceRead([ended], now), 30_000);
 });
 
 test('the next balance read follows the first period that ends', () => {

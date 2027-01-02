@@ -25,6 +25,7 @@ import ApiKeysFilterBar, { ApiKeysSortControl } from '../components/api-keys/Api
 import ApiKeyEditorDialog from '../components/api-keys/ApiKeyEditorDialog';
 import ApiKeySecretDialog from '../components/api-keys/ApiKeySecretDialog';
 import KeyBudgetBar from '../components/api-keys/KeyBudgetBar';
+import KeyListError from '../components/api-keys/KeyListError';
 import UnknownSpendNotice from '../components/api-keys/UnknownSpendNotice';
 import type { KeyTeamOption as TeamOption } from '../components/api-keys/ApiKeyDetailsFields';
 import { emptyKeyForm, keyMutationPayload, validateKeyForm, type KeyFormState } from '../lib/apiKeyForm';
@@ -110,7 +111,7 @@ export default function ApiKeys() {
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
   const now = useBalanceRefresh(list);
   // A native balance is only for the period that it was read in.
-  const items = (result?.data ?? []).map((row) => (result?.native_balances ? { ...row, spend: currentPeriodSpend(row, now, true) } : row));
+  const items = (result?.data ?? []).map((row) => (result?.native_balances === false ? row : { ...row, spend: currentPeriodSpend(row, now) }));
   const pagination = result?.pagination;
   const { data: teamsResult } = useApi(() => teams.list({ limit: 500 }), []);
   const teamsList = useMemo<TeamOption[]>(
@@ -579,12 +580,7 @@ export default function ApiKeys() {
       notice={pageError || listError || unknownSpendCount > 0 ? (
         <div className="space-y-3">
           {pageError ? <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
-          {listError ? (
-            <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-              <span>{result ? 'Could not refresh the API keys. The list shows the last values.' : 'Could not load the API keys.'} {getErrorMessage(listError, '')}</span>
-              <Button variant="secondary" size="sm" onClick={refetch}>Retry</Button>
-            </div>
-          ) : null}
+          {listError ? <KeyListError error={listError} stale={result != null} onRetry={refetch} /> : null}
           {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={refetch} /> : null}
         </div>
       ) : null}

@@ -14,11 +14,14 @@
 --    that both projectors processed can have such facts. Compare only event
 --    IDs: without a start time, the two projectors use different times. The
 --    rollups give the number of facts, and the count of the legacy rows stops
---    at four times that number. Thus the work is always in proportion to the
---    smaller set. If one set is much smaller, do one lookup for each of its
---    rows. If not, one hash join is faster than many lookups. A native charge
---    adds no legacy row. Thus later native traffic, or a long legacy history,
---    does not make this part slow on its own.
+--    when it is larger than that number. Select the method by these numbers:
+--    - Very few legacy rows: one lookup for each of them. A native charge adds
+--      no legacy row, so later native traffic does not make this read slow.
+--    - Not more legacy rows than facts: one hash join.
+--    - More legacy rows than facts: one lookup for each fact. This does not read
+--      the legacy rows, so a long legacy history does not make this read slow.
+--    Lookups in the order of the event IDs use each index page one time. That
+--    is faster than lookups in the order of the charges.
 --
 -- ORDER BY with enable_sort=off makes the planner read the index that starts
 -- with the scope column. Statistics alone can make it select the global time
@@ -102,21 +105,23 @@ BEGIN
                 COALESCE(complete.facts,0)+first_day.facts-after_end.facts AS facts) total
         ) native
         CROSS JOIN LATERAL (
-            SELECT CASE WHEN count(*)<=native.facts/4 THEN 'legacy lookups'
-                WHEN count(*)>native.facts*4 THEN 'fact lookups' ELSE 'hash' END AS method
+            SELECT CASE WHEN count(*)<=native.facts/8 THEN 'legacy lookups'
+                WHEN count(*)<=native.facts THEN 'hash' ELSE 'fact lookups' END AS method
             FROM (
                 SELECT 1 FROM deltallm_spendlog_events l
                 WHERE native.can_have_copies AND l.%1$I=ANY(ARRAY[wanted.scope_id])
-                ORDER BY l.%1$I LIMIT native.facts*4+1
+                ORDER BY l.%1$I LIMIT native.facts+1
             ) l
         ) match
         CROSS JOIN LATERAL (
             SELECT sum(f.spend_exact) AS spend FROM (
-                SELECT f.* FROM (
-                    SELECT l.id FROM deltallm_spendlog_events l
-                    WHERE native.can_have_copies AND match.method='legacy lookups'
-                      AND l.%1$I=ANY(ARRAY[wanted.scope_id])
-                    ORDER BY l.%1$I
+                SELECT f.spend_exact FROM (
+                    SELECT l.id FROM (
+                        SELECT l.id FROM deltallm_spendlog_events l
+                        WHERE native.can_have_copies AND match.method='legacy lookups'
+                          AND l.%1$I=ANY(ARRAY[wanted.scope_id])
+                        ORDER BY l.%1$I
+                    ) l ORDER BY l.id COLLATE "C"
                 ) l
                 CROSS JOIN LATERAL (
                     SELECT f.* FROM deltallm_accounting_usage_facts_v2 f
@@ -126,21 +131,8 @@ BEGIN
                   AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
                   AND f.start_time<COALESCE(wanted.ends_at,'infinity')
                 UNION ALL
-                SELECT f.* FROM (
-                    SELECT f.* FROM deltallm_accounting_usage_facts_v2 f
-                    WHERE native.can_have_copies AND match.method='fact lookups'
-                      AND f.%1$I=ANY(ARRAY[wanted.scope_id]) AND f.protocol_generation=ANY($5)
-                      AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
-                      AND f.start_time<COALESCE(wanted.ends_at,'infinity')
-                    ORDER BY f.%1$I
-                ) f
-                CROSS JOIN LATERAL (
-                    SELECT 1 FROM deltallm_spendlog_events l
-                    WHERE l.id=ANY(ARRAY[f.event_id]) ORDER BY l.id
-                ) l
-                UNION ALL
-                SELECT f.* FROM (
-                    SELECT f.* FROM deltallm_accounting_usage_facts_v2 f
+                SELECT f.spend_exact FROM (
+                    SELECT f.event_id,f.spend_exact FROM deltallm_accounting_usage_facts_v2 f
                     WHERE native.can_have_copies AND match.method='hash'
                       AND f.%1$I=ANY(ARRAY[wanted.scope_id]) AND f.protocol_generation=ANY($5)
                       AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
@@ -153,6 +145,21 @@ BEGIN
                       AND l.%1$I=ANY(ARRAY[wanted.scope_id])
                     ORDER BY l.%1$I
                 ) l ON l.id=f.event_id
+                UNION ALL
+                SELECT f.spend_exact FROM (
+                    SELECT f.event_id,f.spend_exact FROM (
+                        SELECT f.event_id,f.spend_exact FROM deltallm_accounting_usage_facts_v2 f
+                        WHERE native.can_have_copies AND match.method='fact lookups'
+                          AND f.%1$I=ANY(ARRAY[wanted.scope_id]) AND f.protocol_generation=ANY($5)
+                          AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+                          AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+                        ORDER BY f.%1$I
+                    ) f ORDER BY f.event_id COLLATE "C"
+                ) f
+                CROSS JOIN LATERAL (
+                    SELECT 1 FROM deltallm_spendlog_events l
+                    WHERE l.id=ANY(ARRAY[f.event_id]) ORDER BY l.id
+                ) l
             ) f
         ) copied
     $query$,scope_column)

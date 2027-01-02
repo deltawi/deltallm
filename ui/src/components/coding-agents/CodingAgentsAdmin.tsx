@@ -5,6 +5,7 @@ import ConfirmDialog from '../ConfirmDialog';
 import KeyRevocationNotice from '../KeyRevocationNotice';
 import { ContentCard, IndexShell } from '../admin/shells';
 import ChipMenu, { MenuItem, MenuNote } from '../audit/ChipMenu';
+import KeyListError from '../api-keys/KeyListError';
 import UnknownSpendNotice from '../api-keys/UnknownSpendNotice';
 import { Skeleton } from '../usage/ReportBits';
 import DeveloperSetupDrawer from './DeveloperSetupDrawer';
@@ -52,7 +53,7 @@ function AgentName({ agent }: { agent?: string | null }) {
   );
 }
 
-function TodayBar({ row, now, nativeBalances }: { row: ApiKey; now: number; nativeBalances: boolean }) {
+function TodayBar({ row, now, nativeBalances }: { row: ApiKey; now: number; nativeBalances?: boolean }) {
   const spend = currentPeriodSpend(row, now, nativeBalances);
   const limit = <span className="text-gray-400">/ {row.max_budget == null ? 'no limit' : `$${row.max_budget}`}</span>;
   if (spend == null) return <span className="text-amber-700" title={SPEND_UNAVAILABLE_HELP}>Unavailable {limit}</span>;
@@ -108,7 +109,7 @@ export default function CodingAgentsAdmin() {
   const teamList = useApi((signal) => teams.list({ limit: 500 }, signal), []);
   const teamOptions = useMemo(() => teamList.data?.data ?? [], [teamList.data]);
 
-  const nativeBalances = list.data?.native_balances ?? false;
+  const nativeBalances = list.data?.native_balances;
 
   const now = useBalanceRefresh(list);
 
@@ -165,7 +166,7 @@ export default function CodingAgentsAdmin() {
           <MenuItem key={team.team_id} onClick={() => { setTeamFilter(team); close(); }}>{team.team_alias || team.team_id}</MenuItem>
         )) : <MenuNote>No teams.</MenuNote>}
       </ChipMenu>
-      {rows.length > 0 && !list.error ? (
+      {rows.length > 0 ? (
         <span className="ml-auto text-xs text-gray-500">
           Today {totals.spend == null
             ? <b className="font-semibold text-amber-700" title={SPEND_UNAVAILABLE_HELP}>unavailable</b>
@@ -187,23 +188,19 @@ export default function CodingAgentsAdmin() {
       description="One key per developer, with a daily budget. Budgets reset at 00:00 UTC."
       action={<Button onClick={() => setCreating(true)}><Plus className="h-4 w-4" aria-hidden="true" /> Set up a developer</Button>}
       toolbar={toolbar}
-      notice={pageError || unknownSpendCount > 0 ? (
+      notice={pageError || list.error || unknownSpendCount > 0 ? (
         <div className="grid gap-3">
           {pageError ? <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{pageError}</div> : null}
+          {list.error ? <KeyListError error={list.error} stale={list.data != null} onRetry={list.refetch} /> : null}
           {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={list.refetch} /> : null}
         </div>
       ) : null}
     >
       {revocation ? <div className="mb-4"><KeyRevocationNotice key={revocation.invalidation_id} result={revocation} /></div> : null}
-      <ContentCard>
+      {list.error && !list.data ? null : <ContentCard>
         {list.loading && !list.data ? (
           <div className="grid gap-3 p-4" aria-label="Loading coding agents">
             {Array.from({ length: 5 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}
-          </div>
-        ) : list.error ? (
-          <div role="alert" className="flex items-center justify-between gap-3 px-4 py-6 text-sm text-red-700">
-            <span>{list.error instanceof Error ? list.error.message : 'Could not load coding agents.'}</span>
-            <Button variant="secondary" size="sm" onClick={list.refetch}>Retry</Button>
           </div>
         ) : rows.length === 0 ? (
           filtered
@@ -277,7 +274,7 @@ export default function CodingAgentsAdmin() {
             </ul>
           </>
         )}
-      </ContentCard>
+      </ContentCard>}
       {rows.length > 0 ? (
         <p className="mt-3 text-xs text-gray-500">
           The daily budget stops the key for the rest of the day. The team and organization budgets still apply.

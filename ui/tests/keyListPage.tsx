@@ -9,9 +9,11 @@ export const json = (body: unknown, status = 200) => new Response(JSON.stringify
 
 export const unavailable = () => json({ detail: 'Budget balances are temporarily unavailable' }, 503);
 
-export const keyPage = (data: unknown[], extra: { has_more?: boolean; native_balances?: boolean } = {}) => {
+/** An older API version does not send `native_balances`. Use null for its response. */
+export const keyPage = (data: unknown[], extra: { has_more?: boolean; native_balances?: boolean | null } = {}) => {
   const { has_more = false, native_balances = true } = extra;
-  return json({ data, pagination: { total: data.length + (has_more ? 1 : 0), limit: 200, offset: 0, has_more }, native_balances });
+  const page = { data, pagination: { total: data.length + (has_more ? 1 : 0), limit: 200, offset: 0, has_more } };
+  return json(native_balances == null ? page : { ...page, native_balances });
 };
 
 // A controlled clock does not change this timer.

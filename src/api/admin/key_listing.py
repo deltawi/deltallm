@@ -38,8 +38,12 @@ _BUDGET_WINDOW_JOIN = """
 
 
 BUDGET_WINDOW_COLUMNS = """,
-    bw.committed_exact::text AS window_committed, bw.window_ends_at
+    bw.committed_exact::text AS window_committed, bw.window_ends_at,
+    vt.max_budget::text AS window_max_budget
 """
+
+# A limit that is not a number permits no comparison, so it is an unknown limit.
+_LIMIT_SQL = "NULLIF(vt.max_budget::numeric, 'NaN'::numeric)"
 
 
 def _spend_sql(native_accounting: bool) -> str:
@@ -75,7 +79,7 @@ def pop_window_balances(rows: Sequence[dict[str, Any]]) -> AccountingBudgetPage:
         token = row["token"]
         window = budget_window_balance(
             token,
-            max_budget=row["max_budget"],
+            max_budget=row.pop("window_max_budget"),
             committed=row.pop("window_committed"),
             ends_at=row.pop("window_ends_at"),
             budget_duration=row["budget_duration"],
@@ -119,9 +123,7 @@ def append_key_list_filters(
             f"vt.expires > NOW() AND vt.expires <= NOW() + INTERVAL '{EXPIRING_SOON_DAYS} days'"
         )
     elif status == "budget_exhausted":
-        clauses.append(
-            f"vt.max_budget IS NOT NULL AND {_spend_sql(native_accounting)} >= vt.max_budget::numeric"
-        )
+        clauses.append(f"{_spend_sql(native_accounting)} >= {_LIMIT_SQL}")
     if last_used == "never":
         clauses.append("lu.last_used_at IS NULL")
     elif last_used in ("active_7d", "active_30d"):
@@ -148,8 +150,8 @@ def key_list_order_sql(
         spend = _spend_sql(native_accounting)
         # A known zero budget is fully used, as the key list shows it.
         expression = (
-            f"CASE WHEN vt.max_budget > 0 THEN {spend} / vt.max_budget::numeric "
-            f"WHEN vt.max_budget = 0 AND {spend} IS NOT NULL THEN 1 END"
+            f"CASE WHEN {_LIMIT_SQL} > 0 THEN {spend} / {_LIMIT_SQL} "
+            f"WHEN {_LIMIT_SQL} = 0 AND {spend} IS NOT NULL THEN 1 END"
         )
     else:
         expression = "vt.created_at"

@@ -3,6 +3,7 @@ import { SquareTerminal } from 'lucide-react';
 import Button from '../Button';
 import ConfirmDialog from '../ConfirmDialog';
 import { IndexShell } from '../admin/shells';
+import KeyListError from '../api-keys/KeyListError';
 import UnknownSpendNotice from '../api-keys/UnknownSpendNotice';
 import { Skeleton } from '../usage/ReportBits';
 import AgentSetupPanel from './AgentSetupPanel';
@@ -257,15 +258,11 @@ export default function ConnectCodingAgent() {
         {body}
         <section aria-labelledby="my-agent-keys" className="grid gap-2">
           <h2 id="my-agent-keys" className="text-[13px] font-semibold text-gray-900">Your agent keys</h2>
+          {myKeys.error ? <KeyListError error={myKeys.error} stale={myKeys.data != null} onRetry={myKeys.refetch} /> : null}
           {unknownSpendCount > 0 ? <UnknownSpendNotice count={unknownSpendCount} onRetry={myKeys.refetch} /> : null}
-          <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
+          {myKeys.error && !myKeys.data ? null : <div className="overflow-hidden rounded-xl border border-gray-200 bg-white shadow-sm">
             {myKeys.loading && !myKeys.data ? (
               <div className="grid gap-2 p-4">{Array.from({ length: 2 }, (_, index) => <Skeleton key={index} className="h-5 w-full" />)}</div>
-            ) : myKeys.error ? (
-              <div role="alert" className="flex items-center justify-between gap-3 px-4 py-4 text-[13px] text-red-700">
-                <span>{myKeys.error instanceof Error ? myKeys.error.message : 'Could not load your agent keys.'}</span>
-                <Button variant="secondary" size="sm" onClick={myKeys.refetch}>Retry</Button>
-              </div>
             ) : agentKeys.length === 0 ? (
               <p className="px-4 py-6 text-center text-[13px] text-gray-500">You have no agent keys yet.</p>
             ) : (
@@ -292,7 +289,7 @@ export default function ConnectCodingAgent() {
                 })}
               </ul>
             )}
-          </div>
+          </div>}
         </section>
       </div>
       {setupKey ? <KeySetupDrawer apiKey={setupKey} onClose={() => setSetupKey(null)} /> : null}

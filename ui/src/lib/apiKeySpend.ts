@@ -13,12 +13,12 @@ type PeriodBalance = Pick<ApiKey, 'spend' | 'budget_duration' | 'budget_reset_at
 const resetTime = (key: PeriodBalance) => (key.budget_duration && key.budget_reset_at ? Date.parse(key.budget_reset_at) : Number.NaN);
 
 /** Number of keys that a page shows without a spend. This includes a native balance of an ended period. */
-export function countUnknownSpend(rows: PeriodBalance[], now = Date.now(), nativeBalances = false): number {
+export function countUnknownSpend(rows: PeriodBalance[], now = Date.now(), nativeBalances?: boolean): number {
   return rows.filter((row) => currentPeriodSpend(row, now, nativeBalances) == null).length;
 }
 
 /** Sum of the known spend. It is null when every key has an unknown spend, and partial when `unknown` is not 0. */
-export function periodSpendTotal(rows: PeriodBalance[], now = Date.now(), nativeBalances = false): { spend: number | null; unknown: number } {
+export function periodSpendTotal(rows: PeriodBalance[], now = Date.now(), nativeBalances?: boolean): { spend: number | null; unknown: number } {
   const known = rows.map((row) => currentPeriodSpend(row, now, nativeBalances)).filter((spend) => spend != null);
   const unknown = countUnknownSpend(rows, now, nativeBalances);
   return { spend: unknown > 0 && known.length === 0 ? null : known.reduce((sum, spend) => sum + spend, 0), unknown };
@@ -29,10 +29,11 @@ export function periodSpendTotal(rows: PeriodBalance[], now = Date.now(), native
  *
  * An older counter keeps the spend of an ended period until the next request resets it. The spend is then
  * zero. A native balance is only for the period that it was read in. After that period, the spend is unknown.
+ * An older API version does not tell which of the two it returns. The spend is then unknown too.
  */
-export function currentPeriodSpend(key: PeriodBalance, now = Date.now(), nativeBalances = false): number | null {
+export function currentPeriodSpend(key: PeriodBalance, now = Date.now(), nativeBalances?: boolean): number | null {
   if (key.spend == null) return null;
-  if (resetTime(key) <= now) return nativeBalances ? null : 0;
+  if (resetTime(key) <= now) return nativeBalances === false ? 0 : null;
   return Number(key.spend) || 0;
 }
 
@@ -46,9 +47,9 @@ export function periodEnds(rows: PeriodBalance[], now = Date.now()): number[] {
 }
 
 /** Delay until the balances must be read again because a budget period ends, or null for no read. */
-export function nextBalanceRead(rows: PeriodBalance[], now = Date.now(), nativeBalances = false): number | null {
+export function nextBalanceRead(rows: PeriodBalance[], now = Date.now(), nativeBalances?: boolean): number | null {
   const delays = periodEnds(rows, now).map((reset) => reset - now + READ_AFTER_RESET_MS);
   // The period ended before the response arrived, or the browser clock is ahead.
-  if (nativeBalances && rows.some((row) => resetTime(row) <= now)) delays.push(READ_ENDED_PERIOD_MS);
+  if (nativeBalances !== false && rows.some((row) => resetTime(row) <= now)) delays.push(READ_ENDED_PERIOD_MS);
   return delays.length > 0 ? Math.min(...delays) : null;
 }

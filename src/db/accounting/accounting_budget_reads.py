@@ -57,10 +57,12 @@ def budget_window_balance(
     """Read the balance of a current budget window, or the reason that it is unknown.
 
     The result is ``None`` for a scope without a finite budget. Its balance is not
-    in a window.
+    in a window. Read ``max_budget`` as text, because the database client returns a
+    NaN number as a null, and that is the value of no limit.
     """
 
     try:
+        finite = _finite_limit(max_budget)
         if committed is not None:
             reset = _time(ends_at)
             return AccountingBudgetBalance(
@@ -71,7 +73,7 @@ def budget_window_balance(
             )
         # A finite policy without a current authority is unknown, not an
         # unlimited or zero balance.
-        return BalanceUnavailableReason.WINDOW_MISSING if _finite_limit(max_budget) else None
+        return BalanceUnavailableReason.WINDOW_MISSING if finite else None
     except BudgetStateUnavailable:
         return BalanceUnavailableReason.INVALID
 
@@ -189,7 +191,7 @@ class AccountingBudgetReadRepository:
                 COALESCE(e.spend_exact,e.spend::numeric)::text AS legacy_spend,
                 e.budget_duration,e.budget_reset_at,e.metadata,
                 w.committed_exact::text AS committed,w.window_ends_at,
-                {soft_column} AS soft_budget,e.max_budget
+                {soft_column} AS soft_budget,e.max_budget::text AS max_budget
             FROM {table} e
             LEFT JOIN LATERAL (
                 SELECT w.committed_exact,w.window_ends_at
