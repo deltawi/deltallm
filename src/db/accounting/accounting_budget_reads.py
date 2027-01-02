@@ -40,18 +40,24 @@ class BalanceUnavailableReason(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class AccountingBudgetWindow:
-    """Database values of a current budget window. Both are None when there is none."""
-
-    committed: object
-    ends_at: object
-
-
-@dataclass(frozen=True, slots=True)
 class AccountingBudgetBalance:
     scope_id: str
     spend: Decimal
     reset_at: datetime | None
+
+
+def budget_window_balance(
+    scope_id: str, *, committed: object, ends_at: object, budget_duration: object
+) -> AccountingBudgetBalance:
+    """Build a balance from the database values of a current budget window."""
+
+    reset = _time(ends_at)
+    return AccountingBudgetBalance(
+        scope_id,
+        _money(committed),
+        # A lifetime window is not a recurring reset date.
+        reset if budget_duration is not None else None,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,17 +90,9 @@ class AccountingBudgetReadRepository:
         return page.balances
 
     async def read_page(
-        self,
-        scope: AccountingScope,
-        scope_ids: Sequence[str],
-        *,
-        windows: Mapping[str, AccountingBudgetWindow] | None = None,
+        self, scope: AccountingScope, scope_ids: Sequence[str]
     ) -> AccountingBudgetPage:
-        """Keep each readable balance when another scope has no known balance.
-
-        ``windows`` replaces the current budget windows. A caller that selected its
-        rows with these windows then gets balances that agree with that selection.
-        """
+        """Keep each readable balance when another scope has no known balance."""
 
         if not scope_ids:
             return AccountingBudgetPage({}, {})
@@ -114,19 +112,13 @@ class AccountingBudgetReadRepository:
         pending: dict[str, BudgetReadPeriod] = {}
         now = datetime.now(UTC)
         for scope_id, row in rows.items():
-            window = (
-                AccountingBudgetWindow(row["committed"], row["window_ends_at"])
-                if windows is None
-                else windows[scope_id]
-            )
             try:
-                if window.committed is not None:
-                    reset = _time(window.ends_at)
-                    balances[scope_id] = AccountingBudgetBalance(
+                if row["committed"] is not None:
+                    balances[scope_id] = budget_window_balance(
                         scope_id,
-                        _money(window.committed),
-                        # A lifetime window is not a recurring reset date.
-                        reset if row["budget_duration"] is not None else None,
+                        committed=row["committed"],
+                        ends_at=row["window_ends_at"],
+                        budget_duration=row["budget_duration"],
                     )
                 elif _finite_limit(row["max_budget"]):
                     # A finite policy without a current authority is unknown,

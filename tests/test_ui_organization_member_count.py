@@ -165,6 +165,4 @@ async def test_native_spend_overlay_keeps_authorized_scope_and_admin_response_co
     rows = response.json()["data"]
     assert len(rows) == 1 and rows[0]["organization_id"] == "org-visible"
     assert rows[0]["spend"] == 0.6
-    repository.read_page.assert_awaited_once_with(
-        AccountingScope.ORGANIZATION, ["org-visible"], windows=None
-    )
+    repository.read_page.assert_awaited_once_with(AccountingScope.ORGANIZATION, ["org-visible"])

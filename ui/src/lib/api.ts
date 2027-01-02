@@ -15,7 +15,7 @@ import {
   type OrganizationTierAssignment,
   type OrganizationTierAssignmentPayload,
 } from './api/organizations';
-import { BACKGROUND_REQUEST_HEADER } from './sessionActivity';
+import { BACKGROUND_REQUEST_HEADER, backgroundRequestHeaders } from './sessionActivity';
 
 export { ApiError, structuredApiErrorDetail } from './api/transport';
 export type { StructuredApiErrorDetail } from './api/transport';
@@ -963,7 +963,11 @@ export const keys = {
       sort_by?: KeySortKey; sort_direction?: KeySortDirection; limit?: number; offset?: number;
     },
     signal?: AbortSignal,
-  ) => apiFetch<Paginated<ApiKey> & { native_balances?: boolean }>(withQuery('/ui/api/keys', params), { signal }),
+    background = false,
+  ) => apiFetch<Paginated<ApiKey> & { native_balances?: boolean }>(
+    withQuery('/ui/api/keys', params),
+    background ? { signal, headers: backgroundRequestHeaders() } : { signal },
+  ),
   create: (payload: object, signal?: AbortSignal) => apiFetch<ApiKey & { raw_key: string }>('/ui/api/keys', { method: 'POST', json: payload, signal }),
   update: (tokenHash: string, payload: object, signal?: AbortSignal) =>
     apiFetch<ApiKey>(`/ui/api/keys/${encodeURIComponent(tokenHash)}`, { method: 'PUT', json: payload, signal }),

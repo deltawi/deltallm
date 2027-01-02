@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Literal
 
-from src.db.accounting.accounting_budget_reads import AccountingBudgetWindow
+from src.db.accounting.accounting_budget_reads import (
+    AccountingBudgetBalance,
+    budget_window_balance,
+)
 
 KeyOwnerFilter = Literal["person", "service_account", "unassigned"]
 KeyStatusFilter = Literal["active", "expired", "expiring", "budget_exhausted"]
@@ -56,13 +59,24 @@ def budget_window_join() -> str:
     return _BUDGET_WINDOW_JOIN
 
 
-def pop_budget_windows(rows: Sequence[dict[str, Any]]) -> dict[str, AccountingBudgetWindow]:
-    """Remove ``BUDGET_WINDOW_COLUMNS`` from the rows, and return them for each key."""
+def pop_window_balances(rows: Sequence[dict[str, Any]]) -> dict[str, AccountingBudgetBalance]:
+    """Remove ``BUDGET_WINDOW_COLUMNS`` from the rows, and return the balances in them.
 
-    return {
-        row["token"]: AccountingBudgetWindow(row.pop("window_committed"), row.pop("window_ends_at"))
-        for row in rows
-    }
+    A later read can find another window or another budget policy. The sort or the
+    filter used these balances, so the list must show them.
+    """
+
+    balances = {}
+    for row in rows:
+        committed, ends_at = row.pop("window_committed"), row.pop("window_ends_at")
+        if committed is not None:
+            balances[row["token"]] = budget_window_balance(
+                row["token"],
+                committed=committed,
+                ends_at=ends_at,
+                budget_duration=row["budget_duration"],
+            )
+    return balances
 
 
 def append_key_list_filters(

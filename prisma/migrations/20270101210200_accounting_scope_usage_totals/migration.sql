@@ -15,10 +15,11 @@
 --    IDs: without a start time, the two projectors use different times. Start
 --    from the smaller set: the facts of the period, or the legacy rows of the
 --    scope. A native charge adds no legacy row. Thus later native traffic, or a
---    long legacy history, does not make this part slow on its own. A legacy
---    count that reaches its limit is not complete, and the legacy rows are then
---    never the start. The read of the facts skips later generations without a
---    lookup.
+--    long legacy history, does not make this part slow on its own. To find the
+--    smaller set, count both sets to the same limit, and increase the limit
+--    until one count is complete. The larger set thus adds only a small part to
+--    the work. If no count is complete, start from the facts. That read skips
+--    the facts of later generations without a lookup.
 --
 -- ORDER BY with enable_sort=off makes the planner read the index that starts
 -- with the scope column. Statistics alone can make it select the global time
@@ -36,8 +37,6 @@ DECLARE
         WHEN 'api_key' THEN 'api_key' WHEN 'user' THEN 'user_id'
         WHEN 'team' THEN 'team_id' WHEN 'organization' THEN 'organization_id' END;
     copied_generations BIGINT[];
-    -- The maximum number of lookups that start from the legacy rows of a scope.
-    legacy_limit CONSTANT INTEGER := 500000;
 BEGIN
     IF scope_column IS NULL OR COALESCE(cardinality(p_scope_ids),0) NOT BETWEEN 1 AND 500
        OR cardinality(p_period_starts) IS DISTINCT FROM cardinality(p_scope_ids)
@@ -58,8 +57,7 @@ BEGIN
             AND native.protocol_name=c.protocol_name AND native.generation=c.generation
       );
     RETURN QUERY EXECUTE format($query$
-        SELECT wanted.scope_id,COALESCE(complete.spend,0)+COALESCE(first_day.spend,0)
-            -COALESCE(after_end.spend,0)-COALESCE(copied.spend,0)
+        SELECT wanted.scope_id,native.spend-COALESCE(copied.spend,0)
         FROM (
             SELECT item.*,
                 CASE WHEN item.starts_at IS NULL THEN 'month' ELSE 'day' END AS bucket_kind,
@@ -97,29 +95,40 @@ BEGIN
             ) f
         ) after_end
         CROSS JOIN LATERAL (
-            SELECT count(*) AS count FROM (
-                SELECT 1 FROM deltallm_spendlog_events l
-                WHERE wanted.legacy_current AND $5 IS NOT NULL
-                  AND l.%1$I=ANY(ARRAY[wanted.scope_id])
-                ORDER BY l.%1$I LIMIT $6
-            ) l
-        ) legacy_rows
-        CROSS JOIN LATERAL (
-            -- Zero when the legacy count is not complete, so that the facts are the start.
-            SELECT count(*) AS count FROM (
-                SELECT 1 FROM deltallm_accounting_usage_facts_v2 f
-                WHERE legacy_rows.count BETWEEN 1 AND $6-1 AND f.%1$I=ANY(ARRAY[wanted.scope_id])
-                  AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
-                  AND f.start_time<COALESCE(wanted.ends_at,'infinity')
-                ORDER BY f.%1$I LIMIT legacy_rows.count+1
-            ) f
-        ) period_facts
+            SELECT total.spend,
+                wanted.legacy_current AND $5 IS NOT NULL AND total.spend<>0 AS can_have_copies
+            FROM (SELECT COALESCE(complete.spend,0)+COALESCE(first_day.spend,0)
+                -COALESCE(after_end.spend,0) AS spend) total
+        ) native
+        LEFT JOIN LATERAL (
+            -- No row means that no count is complete. The facts are then the start.
+            SELECT legacy.count<facts.count AS from_legacy
+            FROM (VALUES (500),(2000),(8000),(32000),(128000),(512000)) step(size)
+            CROSS JOIN LATERAL (
+                SELECT count(*) AS count FROM (
+                    SELECT 1 FROM deltallm_accounting_usage_facts_v2 f
+                    WHERE native.can_have_copies AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                      AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
+                      AND f.start_time<COALESCE(wanted.ends_at,'infinity')
+                    ORDER BY f.%1$I LIMIT step.size
+                ) f
+            ) facts
+            CROSS JOIN LATERAL (
+                SELECT count(*) AS count FROM (
+                    SELECT 1 FROM deltallm_spendlog_events l
+                    WHERE facts.count>0 AND l.%1$I=ANY(ARRAY[wanted.scope_id])
+                    ORDER BY l.%1$I LIMIT LEAST(step.size,facts.count+1)
+                ) l
+            ) legacy
+            WHERE legacy.count<step.size OR facts.count<step.size
+            LIMIT 1
+        ) smaller ON TRUE
         CROSS JOIN LATERAL (
             SELECT sum(f.spend_exact) AS spend FROM (
                 SELECT f.spend_exact,f.protocol_generation FROM (
                     SELECT f.event_id,f.spend_exact,f.protocol_generation
                     FROM deltallm_accounting_usage_facts_v2 f
-                    WHERE legacy_rows.count>0 AND period_facts.count<=legacy_rows.count
+                    WHERE native.can_have_copies AND smaller.from_legacy IS NOT TRUE
                       AND f.%1$I=ANY(ARRAY[wanted.scope_id])
                       AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
                       AND f.start_time<COALESCE(wanted.ends_at,'infinity')
@@ -132,8 +141,7 @@ BEGIN
                 UNION ALL
                 SELECT f.spend_exact,f.protocol_generation FROM (
                     SELECT l.id FROM deltallm_spendlog_events l
-                    WHERE period_facts.count>legacy_rows.count
-                      AND l.%1$I=ANY(ARRAY[wanted.scope_id])
+                    WHERE smaller.from_legacy AND l.%1$I=ANY(ARRAY[wanted.scope_id])
                     ORDER BY l.%1$I
                 ) l
                 CROSS JOIN LATERAL (
@@ -147,7 +155,6 @@ BEGIN
             WHERE f.protocol_generation=ANY($5)
         ) copied
     $query$,scope_column)
-    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations,
-        legacy_limit;
+    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations;
 END;
 $$;

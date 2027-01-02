@@ -12,7 +12,6 @@ from src.billing.accounting.accounting_protocol import AccountingScope
 from src.db.accounting.accounting_budget_reads import (
     AccountingBudgetBalance,
     AccountingBudgetReadRepository,
-    AccountingBudgetWindow,
     BalanceUnavailableReason,
 )
 
@@ -32,14 +31,15 @@ async def apply_accounting_balances(
     scope: AccountingScope,
     *,
     allow_unavailable: bool = False,
-    windows: Mapping[str, AccountingBudgetWindow] | None = None,
+    known: Mapping[str, AccountingBudgetBalance] | None = None,
 ) -> None:
     """Replace the legacy counters in ``rows`` with native balances.
 
     One unknown balance fails the request with HTTP 503. A list that sets
     ``allow_unavailable`` keeps all rows instead. An unknown balance is then
-    ``None``, never zero and never the old legacy counter. ``windows`` contains the
-    budget windows that the list used to sort or filter ``rows``.
+    ``None``, never zero and never the old legacy counter. ``known`` contains the
+    balances that the list already used to sort or filter ``rows``. They are not
+    read again.
     """
     repository = getattr(request.app.state, "accounting_budget_reads", None)
     if repository is None or not rows:
@@ -47,8 +47,12 @@ async def apply_accounting_balances(
     if not isinstance(repository, AccountingBudgetReadRepository):
         raise RuntimeError("accounting budget read owner is invalid")
     identity = _IDENTITIES[scope]
-    ids = list(dict.fromkeys(str(row[identity]) for row in rows))
-    balances: dict[str, AccountingBudgetBalance] = {}
+    balances: dict[str, AccountingBudgetBalance] = dict(known or {})
+    ids = [
+        scope_id
+        for scope_id in dict.fromkeys(str(row[identity]) for row in rows)
+        if scope_id not in balances
+    ]
     unavailable = dict.fromkeys(ids, BalanceUnavailableReason.NOT_READ)
     try:
         async with asyncio.timeout(2.5):
@@ -57,7 +61,7 @@ async def apply_accounting_balances(
             for offset in range(0, len(ids), 500):
                 page_ids = ids[offset : offset + 500]
                 unavailable.update(dict.fromkeys(page_ids, BalanceUnavailableReason.DATABASE))
-                page = await repository.read_page(scope, page_ids, windows=windows)
+                page = await repository.read_page(scope, page_ids)
                 balances.update(page.balances)
                 unavailable.update(page.unavailable)
                 for scope_id in page.balances:

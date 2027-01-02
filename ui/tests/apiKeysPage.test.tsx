@@ -8,7 +8,7 @@ const key = (name: string, spend: number | null, maxBudget: number | null = 10) 
   rpm_limit: null, tpm_limit: null, rph_limit: null, rpd_limit: null, tpd_limit: null, expires: null,
 });
 
-const withPage = (listKeys: (query: URLSearchParams) => Response | Promise<Response>, run: () => Promise<void>) => withKeyListPage(<ApiKeys />, listKeys, run);
+const withPage = (listKeys: (query: URLSearchParams, background: boolean) => Response | Promise<Response>, run: () => Promise<void>) => withKeyListPage(<ApiKeys />, listKeys, run);
 
 test('a key with an unknown spend stays in the list and never shows $0', async () => {
   const keys = [key('capped', null), key('uncapped', null, null), key('zero-cap', null, 0), key('healthy', 4.5), key('healthy-uncapped', 4.5, null)];
@@ -113,6 +113,17 @@ test('a failed list never shows the keys of other filters', async () => {
     waiting = held();
     await click('My Keys');
     assert.ok(!pageText().includes('team-key') && !pageText().includes('No API keys'));
+  });
+});
+
+test('a filter change after a timer read counts as user activity', async () => {
+  const ends = Date.now() + 100;
+  const reads: boolean[] = [];
+  const daily = () => ({ ...key('daily', 4.5), budget_duration: '1d', budget_reset_at: new Date(Date.now() < ends ? ends : ends + 86_400_000).toISOString() });
+  await withPage((_, background) => { reads.push(background); return keyPage([daily()]); }, async () => {
+    for (let wait = 0; wait < 200 && !reads.includes(true); wait += 1) await settle();
+    await click('All Keys');
+    assert.deepEqual(reads.slice(reads.indexOf(true)), [true, false]);
   });
 });
 

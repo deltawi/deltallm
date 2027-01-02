@@ -53,7 +53,7 @@ from src.api.admin.key_listing import (
     budget_window_join,
     key_list_order_sql,
     needs_budget_window,
-    pop_budget_windows,
+    pop_window_balances,
 )
 from src.auth.roles import Permission
 from src.db.identity.key_creation import (
@@ -704,12 +704,10 @@ async def list_keys(
     )
 
     keys = [dict(row) for row in rows]
-    # A window can end between the two reads. The balances must agree with the
-    # sort and the filter, so they use the windows of the first read.
-    windows = pop_budget_windows(keys) if window_columns else None
+    known = pop_window_balances(keys) if window_columns else None
     # One unknown balance must not hide the other keys.
     await apply_accounting_balances(
-        request, keys, AccountingScope.API_KEY, allow_unavailable=True, windows=windows
+        request, keys, AccountingScope.API_KEY, allow_unavailable=True, known=known
     )
     return {
         "data": [_key_response_payload(row) for row in keys],

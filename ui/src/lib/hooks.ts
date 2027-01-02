@@ -1,7 +1,8 @@
 import { useSessionPrincipal } from './authContext';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: unknown[]) {
+/** The fetcher gets `background` for a read that a timer started, so that the read does not count as user activity. */
+export function useApi<T>(fetcher: (signal: AbortSignal, background: boolean) => Promise<T>, deps: unknown[]) {
   const principal = useSessionPrincipal();
   const dataPrincipal = useRef(principal);
   const [data, setData] = useState<T | null>(null);
@@ -10,6 +11,7 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
   const [nonce, setNonce] = useState(0);
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const backgroundRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -18,17 +20,27 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
     };
   }, []);
 
-  const refetch = useCallback(() => setNonce((n) => n + 1), []);
+  const refetch = useCallback(() => {
+    backgroundRef.current = false;
+    setNonce((n) => n + 1);
+  }, []);
+  const refetchInBackground = useCallback(() => {
+    backgroundRef.current = true;
+    setNonce((n) => n + 1);
+  }, []);
 
   const stableDeps = useMemo(() => [...deps, nonce, principal], [deps, nonce, principal]);
 
   useEffect(() => {
     const controller = new AbortController();
     const requestId = ++requestIdRef.current;
+    // Only the read that the timer started is background work. A later filter change is not.
+    const background = backgroundRef.current;
+    backgroundRef.current = false;
     setLoading(true);
     setError(null);
 
-    fetcher(controller.signal)
+    fetcher(controller.signal, background)
       .then((res) => {
         if (requestId !== requestIdRef.current || !mountedRef.current) return;
         if (controller.signal.aborted) return;
@@ -54,7 +66,7 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, stableDeps);
 
-  return { data: dataPrincipal.current === principal ? data : null, error, loading, refetch };
+  return { data: dataPrincipal.current === principal ? data : null, error, loading, refetch, refetchInBackground };
 }
 
 /**
@@ -64,11 +76,11 @@ export function useApi<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: un
  * response arrives, and also after a failure and during its retry. Keep the same query object while the
  * filters do not change.
  */
-export function useApiList<Q, T>(query: Q, read: (query: Q, signal: AbortSignal) => Promise<T>) {
-  const { data: loaded, loading, error, refetch } = useApi(
-    async (signal) => ({ query, page: await read(query, signal) }),
+export function useApiList<Q, T>(query: Q, read: (query: Q, signal: AbortSignal, background: boolean) => Promise<T>) {
+  const { data: loaded, loading, error, refetch, refetchInBackground } = useApi(
+    async (signal, background) => ({ query, page: await read(query, signal, background) }),
     [query],
   );
   const data = loaded?.query === query ? loaded.page : null;
-  return { data, error, loading: loading || (!data && !error), refetch };
+  return { data, error, loading: loading || (!data && !error), refetch, refetchInBackground };
 }

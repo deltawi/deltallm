@@ -32,7 +32,7 @@ export const held = () => {
 };
 
 /** Render a page that reads `/ui/api/keys`. Each other read returns an empty list. */
-export async function withKeyListPage(element: ReactElement, listKeys: (query: URLSearchParams) => Response | Promise<Response>, run: () => Promise<void>) {
+export async function withKeyListPage(element: ReactElement, listKeys: (query: URLSearchParams, background: boolean) => Response | Promise<Response>, run: () => Promise<void>) {
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://localhost' });
   Object.defineProperty(dom.window.HTMLElement.prototype, 'attachEvent', { configurable: true, value() {} });
   Object.defineProperty(dom.window.HTMLElement.prototype, 'detachEvent', { configurable: true, value() {} });
@@ -48,12 +48,14 @@ export async function withKeyListPage(element: ReactElement, listKeys: (query: U
   };
   for (const [name, value] of Object.entries(values)) Object.defineProperty(globalThis, name, { configurable: true, value });
   const previousFetch = globalThis.fetch;
-  globalThis.fetch = async (input) => {
+  globalThis.fetch = async (input, init) => {
     const url = new URL(String(input), 'http://localhost');
     if (url.pathname === '/auth/me') {
       return json({ authenticated: true, auth_mode: 'session', account_id: 'admin', role: 'platform_admin' });
     }
-    if (url.pathname === '/ui/api/keys') return listKeys(url.searchParams);
+    if (url.pathname === '/ui/api/keys') {
+      return listKeys(url.searchParams, new Headers(init?.headers).get('X-DeltaLLM-Background') === '1');
+    }
     return json({ data: [], pagination: { total: 0, limit: 500, offset: 0, has_more: false } });
   };
   const root = createRoot(document.getElementById('root')!);

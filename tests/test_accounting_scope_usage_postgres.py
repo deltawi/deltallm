@@ -5,6 +5,7 @@ from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -16,6 +17,7 @@ from src.api.admin.endpoints import keys as keys_endpoints
 from src.billing.accounting.accounting_protocol import AccountingScope
 from src.billing.accounting.reporting.accounting_projection import AccountingProjectionWorker
 from src.billing.accounting.reporting.accounting_read_model_claims import READ_MODEL_PROJECTION
+from src.billing.budgets.budget import BudgetStateUnavailable
 from src.db.accounting.accounting_budget_reads import AccountingBudgetReadRepository
 from tests.test_accounting_budget_period_postgres import cleanup, expire_policy
 from tests.test_accounting_budget_policy_history_postgres import owners
@@ -247,15 +249,15 @@ async def test_native_generation_reads_no_copied_charges(accounting_db, checkpoi
         await _remove_usage(db, tag)
 
 
-async def _set_legacy_limit(tx, limit):
-    """Use a small limit until the end of the transaction, so that a test needs few rows."""
+async def _set_count_limits(tx, limits):
+    """Use small limits until the end of the transaction, so that a test needs few rows."""
 
     source = (
         await tx.query_raw(
             "SELECT pg_get_functiondef('deltallm_accounting_scope_usage'::regproc) AS source"
         )
     )[0]["source"]
-    changed = source.replace(":= 500000;", f":= {limit};")
+    changed = source.replace("(500),(2000),(8000),(32000),(128000),(512000)", limits)
     assert changed != source
     await tx.execute_raw(changed)
 
@@ -266,28 +268,33 @@ class _RollBack(Exception):
 
 @pytest.mark.parametrize("scope", list(_COLUMNS))
 @pytest.mark.parametrize(
-    ("facts", "copied_generation", "limit", "lookups"),
+    ("facts", "copied_generation", "limits", "lookups", "legacy_entries"),
     [
-        pytest.param(540, _GENERATION, 34, 33, id="native-traffic-after-the-copies"),
-        pytest.param(3, _GENERATION, 34, 3, id="long-legacy-history"),
-        pytest.param(3, _GENERATION - 1, 34, 0, id="long-legacy-history-later-generation"),
-        # The legacy count is not complete. Each set has more rows than the limit.
-        pytest.param(32, _GENERATION, 20, 32, id="legacy-rows-over-the-limit"),
-        pytest.param(540, _GENERATION - 1, 20, 0, id="later-generation-over-the-limit"),
-        pytest.param(540, _GENERATION - 1, 33, 0, id="later-generation-at-the-limit"),
+        # The last count of the legacy rows is complete. The read then starts from them.
+        pytest.param(540, _GENERATION, "(4),(40)", 33, 4 + 33 + 33, id="later-native-traffic"),
+        # The first count of the facts is complete.
+        pytest.param(3, _GENERATION, "(4),(40)", 3, 4, id="long-legacy-history"),
+        pytest.param(3, _GENERATION - 1, "(4),(40)", 0, 4, id="long-legacy-history-later-facts"),
+        pytest.param(0, _GENERATION, "(4),(40)", 0, 0, id="no-facts"),
+        # No count is complete. The read starts from the facts.
+        pytest.param(32, _GENERATION, "(4),(20)", 32, 4 + 20, id="both-over-the-limits"),
+        pytest.param(540, _GENERATION - 1, "(4),(20)", 0, 4 + 20, id="later-facts-over-the-limits"),
+        pytest.param(540, _GENERATION - 1, "(4),(33)", 0, 4 + 33, id="later-facts-at-the-limit"),
     ],
 )
 async def test_copied_charges_are_read_from_the_smaller_set(
-    accounting_db, scope, facts, copied_generation, limit, lookups
+    accounting_db, scope, facts, copied_generation, limits, lookups, legacy_entries
 ):
     clients, _ = accounting_db
     db = clients[0]
     tag = uuid4().hex
     identity = f"{scope.replace('api_key', 'key').replace('organization', 'org')}:{tag}"
     counter = (
-        "SELECT sum(pg_stat_get_xact_numscans(oid))::integer AS lookups FROM pg_class "
-        "WHERE relname IN ('deltallm_accounting_usage_facts_v2_pkey',"
-        "'deltallm_spendlog_events_pkey')"
+        "SELECT sum(pg_stat_get_xact_numscans(indexrelid)) FILTER (WHERE indisprimary)::integer "
+        "AS lookups,sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
+        "'deltallm_spendlog_events'::regclass)::integer AS legacy_entries FROM pg_index WHERE "
+        "indrelid IN ('deltallm_accounting_usage_facts_v2'::regclass,"
+        "'deltallm_spendlog_events'::regclass)"
     )
     try:
         # The scope has 33 legacy rows, and none of them is a copy.
@@ -296,13 +303,14 @@ async def test_copied_charges_are_read_from_the_smaller_set(
             await _checkpoint(db, projection, copied_generation)
         with suppress(_RollBack):
             async with db.tx() as tx:
-                await _set_legacy_limit(tx, limit)
-                before = (await tx.query_raw(counter))[0]["lookups"]
+                await _set_count_limits(tx, limits)
+                before = (await tx.query_raw(counter))[0]
                 totals = await _usage(tx, scope, [identity], [(None, None)], [True])
-                after = (await tx.query_raw(counter))[0]["lookups"]
+                after = (await tx.query_raw(counter))[0]
                 raise _RollBack
         assert totals == {identity: Decimal(facts * (facts + 1) // 2) / 1_000_000}
-        assert after - before == lookups
+        read = {name: after[name] - before[name] for name in before}
+        assert read == {"lookups": lookups, "legacy_entries": legacy_entries}
     finally:
         await _remove_usage(db, tag)
 
@@ -489,8 +497,9 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
 
 
 @pytest.mark.parametrize("params", [{"sort_by": "budget_used"}, {"status": "budget_exhausted"}])
+@pytest.mark.parametrize("change", ["window_ends", "duration_removed", "read_fails"])
 async def test_key_list_shows_the_balance_that_it_sorts_or_filters(
-    accounting_db, monkeypatch, params
+    accounting_db, monkeypatch, params, change
 ):
     clients, generation = accounting_db
     db = clients[0]
@@ -499,11 +508,24 @@ async def test_key_list_shows_the_balance_that_it_sorts_or_filters(
     healthy, uncapped = "healthy-" + uuid4().hex, "uncapped-" + uuid4().hex
     apply_balances = keys_endpoints.apply_accounting_balances
 
-    async def apply_after_the_window_ends(*args, **kwargs):
-        await expire_policy(db, generation, "api_key", used_up, roll=False)
+    async def apply_after_the_change(*args, **kwargs):
+        if change == "window_ends":
+            await expire_policy(db, generation, "api_key", used_up, roll=False)
+        elif change == "duration_removed":
+            await db.execute_raw(
+                "UPDATE deltallm_verificationtoken SET budget_duration=NULL,budget_reset_at=NULL "
+                "WHERE token=$1",
+                used_up,
+            )
+        else:
+            monkeypatch.setattr(
+                AccountingBudgetReadRepository,
+                "_entities",
+                AsyncMock(side_effect=BudgetStateUnavailable()),
+            )
         await apply_balances(*args, **kwargs)
 
-    monkeypatch.setattr(keys_endpoints, "apply_accounting_balances", apply_after_the_window_ends)
+    monkeypatch.setattr(keys_endpoints, "apply_accounting_balances", apply_after_the_change)
     try:
         await db.execute_raw(
             "INSERT INTO deltallm_verificationtoken(id,token,team_id,max_budget,updated_at) "
@@ -517,37 +539,23 @@ async def test_key_list_shows_the_balance_that_it_sorts_or_filters(
             "budget_reset_at=NOW()+INTERVAL '30 minutes' WHERE token=$1",
             used_up,
         )
-        await db.execute_raw(
-            "UPDATE deltallm_accounting_budget_windows SET committed_exact=10 "
-            "WHERE generation=$1 AND scope_id=$2",
-            generation,
-            used_up,
-        )
         selected = await db.query_raw(
-            "SELECT window_ends_at FROM deltallm_accounting_budget_windows "
-            "WHERE generation=$1 AND scope_id=$2",
+            "UPDATE deltallm_accounting_budget_windows SET committed_exact=10 "
+            "WHERE generation=$1 AND scope_id=$2 RETURNING window_ends_at",
             generation,
             used_up,
         )
         ends_at = datetime.fromisoformat(selected[0]["window_ends_at"])
 
         rows = await _list_keys(db, monkeypatch, team, **params)
-        balances = [(row["token"], row["spend"]) for row in rows]
         known = [(used_up, 10.0)]
         if "sort_by" in params:
             # A key without a budget has no window. Its balance comes from its usage.
-            known += [(healthy, 0.0), (uncapped, 0.0)]
-        assert balances == known
-        reset = {row["token"]: row["budget_reset_at"] for row in rows}
-        assert datetime.fromisoformat(reset[used_up]) == ends_at
+            known += [(healthy, 0.0), (uncapped, None if change == "read_fails" else 0.0)]
+        assert [(row["token"], row["spend"]) for row in rows] == known
+        assert rows[0]["budget_duration"] == "1h"
+        assert datetime.fromisoformat(rows[0]["budget_reset_at"]) == ends_at
         assert all(not key.startswith("window_") for row in rows for key in row)
-        # The next read finds no current window.
-        rows = await _list_keys(db, monkeypatch, team)
-        assert {row["token"]: row["spend"] for row in rows} == {
-            used_up: None,
-            healthy: 0.0,
-            uncapped: 0.0,
-        }
     finally:
         await db.execute_raw(
             "DELETE FROM deltallm_verificationtoken WHERE token IN ($1,$2)", healthy, uncapped

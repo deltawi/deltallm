@@ -302,14 +302,16 @@ checkpoints for a generation before it writes. Thus only a generation with the
 checkpoints of both projectors can have a copied fact. The function compares only event
 IDs. For a charge without a start time, the compatibility projector uses its own clock
 and the native projector uses the end time, so the two times can differ by days. The
-function counts the legacy rows of the scope and the facts of the period, and does one
-lookup for each row of the smaller set. A native charge adds no legacy row. Thus later
-native traffic, or a long legacy history, does not make this part slow on its own. The
-count of the legacy rows stops at 500,000. That count is not complete, and the function
-then starts from the facts, as the previous balance read did. It skips the facts of
-later generations without a lookup. A scope with more than 500,000 rows in both sets can
-still pass the read time limit. A database that always used native execution reads no
-legacy rows for it. Do not delete projection checkpoints.
+function does one lookup for each row of the smaller set: the facts of the period, or the
+legacy rows of the scope. A native charge adds no legacy row. Thus later native traffic,
+or a long legacy history, does not make this part slow on its own. To find the smaller
+set, the function counts both sets to the same limit. It increases the limit from 500 to
+512,000 rows until one count is complete. Thus the larger set adds only a small part to
+the work. If no count is complete, the function starts from the facts, as the previous
+balance read did, and skips the facts of later generations without a lookup. A scope with
+more than 512,000 rows in both sets can still pass the read time limit. A scope with no
+native spend, and a database that always used native execution, read no legacy rows for
+it. Do not delete projection checkpoints.
 
 The function needs a key index and a user index on the rollups. Organizations and
 teams have one already. Migrations `20270101210000_accounting_usage_rollup_key_index`
@@ -322,9 +324,10 @@ In a local test with 600,000 facts, 220,000 legacy rows and 36,480 rollup rows, 
 lifetime read of three keys decreased from approximately 2,000 ms to less than 20 ms.
 A read of 500 organizations with no usage used less than 20 ms. In a generation that
 both projectors processed, with 50,000 copied charges more, the lifetime read used
-approximately 700 ms. There, a key with one fact and 1,000,000 legacy rows used less
-than 250 ms. A key with 1,500,000 legacy rows and 600,000 facts of a later generation
-used less than 500 ms. Each new index used less than 0.4 MB. A full rewrite of all
+approximately 800 ms. There, a key with one fact and 1,000,000 legacy rows used less
+than 50 ms. A key with 1,500,000 legacy rows and 600,000 facts of a later generation used
+less than 700 ms. A read of 128 organizations with 20,000 legacy rows and 10 facts each
+used less than 20 ms. Each new index used less than 0.4 MB. A full rewrite of all
 rollup rows took 0.02 ms more for each row. The reporting worker does these writes, not
 the inference path. There is no new usage-fact index and no per-request counter write.
 

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import CodingAgentsAdmin from '../src/components/coding-agents/CodingAgentsAdmin';
 import ConnectCodingAgent from '../src/components/coding-agents/ConnectCodingAgent';
+import ApiKeys from '../src/pages/ApiKeys';
 import { button, click, held, keyPage, pageText, settle, unavailable, withKeyListPage } from './keyListPage';
 
 const DAY_MS = 86_400_000;
@@ -114,6 +115,23 @@ test('an open page reads the new balance when the period ends', async () => {
       await waiting.release(keyPage([key('daily', 0.25, 10)]));
       await until(/\$0\.25/);
       assert.ok(!/unavailable/i.test(pageText()));
+    });
+  }
+});
+
+test('a timer read does not count as user activity, and a retry does', async () => {
+  for (const element of [...pages, <ApiKeys />]) {
+    const ends = Date.now() + 100;
+    const reads: boolean[] = [];
+    // After the period, the balance stays unknown, so the page offers a retry.
+    const list = (_: URLSearchParams, background: boolean) => {
+      reads.push(background);
+      return keyPage([Date.now() < ends ? key('daily', 4.5, 10, ends - Date.now()) : { ...key('daily', null, 10), budget_reset_at: null }]);
+    };
+    await withKeyListPage(element, list, async () => {
+      for (let wait = 0; wait < 200 && !reads.includes(true); wait += 1) await settle();
+      await click('Retry');
+      assert.deepEqual(reads.slice(reads.indexOf(true)), [true, false]);
     });
   }
 });

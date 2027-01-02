@@ -18,12 +18,13 @@ function runAt(time: number, run: () => void): () => void {
 
 /**
  * Read the list again when a budget period ends, so an open page does not keep an old balance. The read
- * repeats until a new page arrives, because a read can fail.
+ * repeats until a new page arrives, because a read can fail. Give it a background read, so that an open
+ * page does not keep an idle session signed in.
  *
  * Returns the time to show the balances for. It changes at the end of each period, before the new balance
  * arrives, so the page does not show the spend of the old period as the current spend.
  */
-export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: boolean } | null, refetch: () => void): number {
+export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: boolean } | null, refetchInBackground: () => void): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const start = Date.now();
@@ -34,7 +35,7 @@ export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: bool
     let cancelRead = () => {};
     const readAt = (time: number) => {
       cancelRead = runAt(time, () => {
-        refetch();
+        refetchInBackground();
         readAt(Date.now() + READ_ENDED_PERIOD_MS);
       });
     };
@@ -44,6 +45,6 @@ export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: bool
       cancelClocks.forEach((cancel) => cancel());
       cancelRead();
     };
-  }, [page, refetch]);
+  }, [page, refetchInBackground]);
   return now;
 }
