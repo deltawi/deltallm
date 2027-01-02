@@ -105,9 +105,10 @@ export default function ApiKeys() {
     () => ({ search, my_keys: myKeysMode || undefined, ...keyListQuery(filters, listSort), limit: pageSize, offset: pageOffset }),
     [search, myKeysMode, filters, listSort, pageOffset],
   );
-  const { data: result, loading, error: listError, refetch, refetchInBackground } = useApiList(listQuery, keys.list);
+  const list = useApiList(listQuery, keys.list);
+  const { data: result, loading, error: listError, refetch } = list;
   const filtering = Boolean(search) || activeKeyFilterCount(filters) > 0;
-  const now = useBalanceRefresh(result, refetchInBackground);
+  const now = useBalanceRefresh(list);
   // A native balance is only for the period that it was read in.
   const items = (result?.data ?? []).map((row) => (result?.native_balances ? { ...row, spend: currentPeriodSpend(row, now, true) } : row));
   const pagination = result?.pagination;

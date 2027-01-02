@@ -1,7 +1,7 @@
 """Apply native balances only after the endpoint has authorized its rows."""
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 import asyncio
 import logging
@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request
 
 from src.billing.accounting.accounting_protocol import AccountingScope
 from src.db.accounting.accounting_budget_reads import (
-    AccountingBudgetBalance,
+    AccountingBudgetPage,
     AccountingBudgetReadRepository,
     BalanceUnavailableReason,
 )
@@ -31,15 +31,15 @@ async def apply_accounting_balances(
     scope: AccountingScope,
     *,
     allow_unavailable: bool = False,
-    known: Mapping[str, AccountingBudgetBalance] | None = None,
+    known: AccountingBudgetPage | None = None,
 ) -> None:
     """Replace the legacy counters in ``rows`` with native balances.
 
     One unknown balance fails the request with HTTP 503. A list that sets
     ``allow_unavailable`` keeps all rows instead. An unknown balance is then
     ``None``, never zero and never the old legacy counter. ``known`` contains the
-    balances that the list already used to sort or filter ``rows``. They are not
-    read again.
+    results, also the unknown balances, that the list already used to sort or filter
+    ``rows``. They are not read again.
     """
     repository = getattr(request.app.state, "accounting_budget_reads", None)
     if repository is None or not rows:
@@ -47,13 +47,18 @@ async def apply_accounting_balances(
     if not isinstance(repository, AccountingBudgetReadRepository):
         raise RuntimeError("accounting budget read owner is invalid")
     identity = _IDENTITIES[scope]
-    balances: dict[str, AccountingBudgetBalance] = dict(known or {})
+    known = known or AccountingBudgetPage({}, {})
+    balances = dict(known.balances)
+    requested = dict.fromkeys(str(row[identity]) for row in rows)
     ids = [
         scope_id
-        for scope_id in dict.fromkeys(str(row[identity]) for row in rows)
-        if scope_id not in balances
+        for scope_id in requested
+        if scope_id not in known.balances and scope_id not in known.unavailable
     ]
-    unavailable = dict.fromkeys(ids, BalanceUnavailableReason.NOT_READ)
+    unavailable = {
+        **known.unavailable,
+        **dict.fromkeys(ids, BalanceUnavailableReason.NOT_READ),
+    }
     try:
         async with asyncio.timeout(2.5):
             # Legacy organization/team listings are not paged. Each read is
@@ -61,7 +66,7 @@ async def apply_accounting_balances(
             for offset in range(0, len(ids), 500):
                 page_ids = ids[offset : offset + 500]
                 unavailable.update(dict.fromkeys(page_ids, BalanceUnavailableReason.DATABASE))
-                page = await repository.read_page(scope, page_ids)
+                page = await repository.read_page(scope, page_ids, partial=allow_unavailable)
                 balances.update(page.balances)
                 unavailable.update(page.unavailable)
                 for scope_id in page.balances:
@@ -77,7 +82,7 @@ async def apply_accounting_balances(
         logger.warning(
             "Budget balances unavailable: scope=%s requested=%d %s",
             scope.value,
-            len(ids),
+            len(requested),
             " ".join(f"{reason}={count}" for reason, count in sorted(reasons.items())),
         )
         if not allow_unavailable:

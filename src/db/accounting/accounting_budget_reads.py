@@ -47,22 +47,38 @@ class AccountingBudgetBalance:
 
 
 def budget_window_balance(
-    scope_id: str, *, committed: object, ends_at: object, budget_duration: object
-) -> AccountingBudgetBalance:
-    """Build a balance from the database values of a current budget window."""
+    scope_id: str,
+    *,
+    max_budget: object,
+    committed: object,
+    ends_at: object,
+    budget_duration: object,
+) -> AccountingBudgetBalance | BalanceUnavailableReason | None:
+    """Read the balance of a current budget window, or the reason that it is unknown.
 
-    reset = _time(ends_at)
-    return AccountingBudgetBalance(
-        scope_id,
-        _money(committed),
-        # A lifetime window is not a recurring reset date.
-        reset if budget_duration is not None else None,
-    )
+    The result is ``None`` for a scope without a finite budget. Its balance is not
+    in a window.
+    """
+
+    try:
+        if committed is not None:
+            reset = _time(ends_at)
+            return AccountingBudgetBalance(
+                scope_id,
+                _money(committed),
+                # A lifetime window is not a recurring reset date.
+                reset if budget_duration is not None else None,
+            )
+        # A finite policy without a current authority is unknown, not an
+        # unlimited or zero balance.
+        return BalanceUnavailableReason.WINDOW_MISSING if _finite_limit(max_budget) else None
+    except BudgetStateUnavailable:
+        return BalanceUnavailableReason.INVALID
 
 
 @dataclass(frozen=True, slots=True)
 class AccountingBudgetPage:
-    """Each requested scope is in exactly one of these mappings."""
+    """A scope that was read is in exactly one of these mappings."""
 
     balances: Mapping[str, AccountingBudgetBalance]
     unavailable: Mapping[str, BalanceUnavailableReason]
@@ -84,15 +100,19 @@ class AccountingBudgetReadRepository:
     ) -> Mapping[str, AccountingBudgetBalance]:
         """Return all balances, or fail if one balance is not available."""
 
-        page = await self.read_page(scope, scope_ids)
+        page = await self.read_page(scope, scope_ids, partial=False)
         if page.unavailable:
             raise BudgetStateUnavailable()
         return page.balances
 
     async def read_page(
-        self, scope: AccountingScope, scope_ids: Sequence[str]
+        self, scope: AccountingScope, scope_ids: Sequence[str], *, partial: bool = True
     ) -> AccountingBudgetPage:
-        """Keep each readable balance when another scope has no known balance."""
+        """Read each balance, and give the reason for each unknown balance.
+
+        A caller that cannot use a page with an unknown balance sets ``partial`` to
+        false. The read then stops before it adds up the usage.
+        """
 
         if not scope_ids:
             return AccountingBudgetPage({}, {})
@@ -112,20 +132,20 @@ class AccountingBudgetReadRepository:
         pending: dict[str, BudgetReadPeriod] = {}
         now = datetime.now(UTC)
         for scope_id, row in rows.items():
-            try:
-                if row["committed"] is not None:
-                    balances[scope_id] = budget_window_balance(
-                        scope_id,
-                        committed=row["committed"],
-                        ends_at=row["window_ends_at"],
-                        budget_duration=row["budget_duration"],
-                    )
-                elif _finite_limit(row["max_budget"]):
-                    # A finite policy without a current authority is unknown,
-                    # not an unlimited or zero balance.
-                    unavailable[scope_id] = BalanceUnavailableReason.WINDOW_MISSING
-                    continue
-                else:
+            window = budget_window_balance(
+                scope_id,
+                max_budget=row["max_budget"],
+                committed=row["committed"],
+                ends_at=row["window_ends_at"],
+                budget_duration=row["budget_duration"],
+            )
+            if isinstance(window, BalanceUnavailableReason):
+                unavailable[scope_id] = window
+                continue
+            if window is not None:
+                balances[scope_id] = window
+            else:
+                try:
                     period = budget_read_period(
                         row["budget_duration"],
                         _time(row["budget_reset_at"]),
@@ -133,12 +153,16 @@ class AccountingBudgetReadRepository:
                         now=now,
                     )
                     base = _money(row["legacy_spend"]) if period.legacy_current else Decimal(0)
-                    balances[scope_id] = AccountingBudgetBalance(scope_id, base, period.ends_at)
-                    pending[scope_id] = period
-            except BudgetStateUnavailable:
-                continue
+                except BudgetStateUnavailable:
+                    continue
+                balances[scope_id] = AccountingBudgetBalance(scope_id, base, period.ends_at)
+                pending[scope_id] = period
             del unavailable[scope_id]
-        if pending:
+        if pending and unavailable and not partial:
+            for scope_id in pending:
+                del balances[scope_id]
+                unavailable[scope_id] = BalanceUnavailableReason.NOT_READ
+        elif pending:
             failure: BalanceUnavailableReason | None = None
             totals: dict[str, Decimal] = {}
             try:

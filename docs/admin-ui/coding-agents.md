@@ -61,7 +61,7 @@ DeltaLLM forwards the session ID that OpenCode sends. When a client sends none, 
 
 The key budget resets every day at 00:00 UTC. When the key spends its daily budget, the gateway refuses requests with that key until the next reset. The team and organization budgets also apply.
 
-**Today** on the page shows the spend since the last reset. An open page reads the spend again immediately after the reset. Without native accounting, the page shows $0.00 after 00:00 UTC, before the next request resets the stored value.
+**Today** on the page shows the spend since the last reset. An open page reads the spend again immediately after the reset, or when its browser tab is visible again. Without native accounting, the page shows $0.00 after 00:00 UTC, before the next request resets the stored value.
 
 If the gateway cannot read the spend of a key, the page shows **Unavailable** for that key. The total then shows **at least** before the known spend, and how many keys have no spend value. Select **Retry** in the message to read the spend again. With native accounting, a key also shows **Unavailable** after 00:00 UTC until the page reads the spend of the new day.
 

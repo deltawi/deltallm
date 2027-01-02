@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from src.db.accounting.accounting_budget_reads import (
     AccountingBudgetBalance,
+    AccountingBudgetPage,
+    BalanceUnavailableReason,
     budget_window_balance,
 )
 
@@ -42,10 +44,10 @@ BUDGET_WINDOW_COLUMNS = """,
 
 def _spend_sql(native_accounting: bool) -> str:
     if native_accounting:
-        # A missing window is an unknown balance, as in the list response. The
-        # old counter of the key row is not a substitute. NULL sorts last, and
-        # the budget filter does not match it.
-        return "bw.committed_exact"
+        # A missing window or an invalid amount is an unknown balance, as in the
+        # list response. The old counter of the key row is not a substitute. NULL
+        # sorts last, and the budget filter does not match it.
+        return "NULLIF(bw.committed_exact, 'NaN'::numeric)"
     return "vt.spend::numeric"
 
 
@@ -59,24 +61,30 @@ def budget_window_join() -> str:
     return _BUDGET_WINDOW_JOIN
 
 
-def pop_window_balances(rows: Sequence[dict[str, Any]]) -> dict[str, AccountingBudgetBalance]:
-    """Remove ``BUDGET_WINDOW_COLUMNS`` from the rows, and return the balances in them.
+def pop_window_balances(rows: Sequence[dict[str, Any]]) -> AccountingBudgetPage:
+    """Remove ``BUDGET_WINDOW_COLUMNS`` from the rows, and return their balances.
 
     A later read can find another window or another budget policy. The sort or the
-    filter used these balances, so the list must show them.
+    filter used these values, so the list must show them, also when a balance is
+    unknown. A key without a finite budget is not in the result.
     """
 
-    balances = {}
+    balances: dict[str, AccountingBudgetBalance] = {}
+    unavailable: dict[str, BalanceUnavailableReason] = {}
     for row in rows:
-        committed, ends_at = row.pop("window_committed"), row.pop("window_ends_at")
-        if committed is not None:
-            balances[row["token"]] = budget_window_balance(
-                row["token"],
-                committed=committed,
-                ends_at=ends_at,
-                budget_duration=row["budget_duration"],
-            )
-    return balances
+        token = row["token"]
+        window = budget_window_balance(
+            token,
+            max_budget=row["max_budget"],
+            committed=row.pop("window_committed"),
+            ends_at=row.pop("window_ends_at"),
+            budget_duration=row["budget_duration"],
+        )
+        if isinstance(window, BalanceUnavailableReason):
+            unavailable[token] = window
+        elif window is not None:
+            balances[token] = window
+    return AccountingBudgetPage(balances, unavailable)
 
 
 def append_key_list_filters(

@@ -198,6 +198,25 @@ async def test_one_unknown_balance_keeps_the_other_balances():
     }
 
 
+async def test_strict_read_stops_before_the_usage_when_a_balance_is_already_unknown():
+    rows = [entity(scope_id="stuck", max_budget=10), entity(scope_id="unlimited")]
+    db = SimpleNamespace(query_raw=AsyncMock(return_value=rows))
+    repository = AccountingBudgetReadRepository(db)
+    with pytest.raises(BudgetStateUnavailable):
+        await repository.balances(AccountingScope.TEAM, ["stuck", "unlimited"])
+    db.query_raw.assert_awaited_once()
+
+    app = FastAPI()
+    app.state.accounting_budget_reads = repository
+    with pytest.raises(HTTPException):
+        await apply_accounting_balances(
+            Request({"type": "http", "app": app}),
+            [{"team_id": "stuck", "spend": 0.0}, {"team_id": "unlimited", "spend": 0.0}],
+            AccountingScope.TEAM,
+        )
+    assert db.query_raw.await_count == 2
+
+
 @pytest.mark.parametrize("result", [TimeoutError(), [], [{"scope_id": "other", "spend": "1"}]])
 async def test_failed_usage_read_never_returns_the_legacy_part_as_a_balance(result):
     db = SimpleNamespace(

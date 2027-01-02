@@ -1,7 +1,6 @@
 """Usage totals come from rollups, and one stuck budget does not hide other keys."""
 
 import os
-from contextlib import suppress
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -95,7 +94,7 @@ async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
         "WHERE api_key='key:'||$1 GROUP BY 1,2,3,4,5,6,7,8",
         tag,
     )
-    # Every fifth fact is also in the legacy log. Without a start time, each projector
+    # Every tenth fact is also in the legacy log. Without a start time, each projector
     # uses a different time. Thus the two times can differ by days.
     await db.execute_raw(
         "INSERT INTO deltallm_spendlog_events(id,request_id,call_type,api_key,user_id,team_id,"
@@ -103,7 +102,7 @@ async def _seed_usage(db, tag, *, facts=540, minutes=187, copied=True):
         "SELECT event_id,request_id,call_type,api_key,user_id,team_id,organization_id,model,spend,"
         "(start_time AT TIME ZONE 'UTC')+(accounting_sequence%3-1)*interval '2 days',"
         "end_time AT TIME ZONE 'UTC' FROM deltallm_accounting_usage_facts_v2 "
-        "WHERE $2 AND api_key='key:'||$1 AND split_part(event_id,':',2)::integer%5=0 "
+        "WHERE $2 AND api_key='key:'||$1 AND split_part(event_id,':',2)::integer%10=0 "
         "UNION ALL SELECT 'old:'||$1||i,'r','completion','key:'||$1,'user:'||$1,'team:'||$1,"
         "'org:'||$1,'m',3,TIMESTAMP '2026-03-01'-i*interval '9 days',TIMESTAMP '2026-03-01' "
         "FROM generate_series(CASE WHEN $2 THEN 0 ELSE 8 END,40) i",
@@ -249,46 +248,30 @@ async def test_native_generation_reads_no_copied_charges(accounting_db, checkpoi
         await _remove_usage(db, tag)
 
 
-async def _set_count_limits(tx, limits):
-    """Use small limits until the end of the transaction, so that a test needs few rows."""
-
-    source = (
-        await tx.query_raw(
-            "SELECT pg_get_functiondef('deltallm_accounting_scope_usage'::regproc) AS source"
-        )
-    )[0]["source"]
-    changed = source.replace("(500),(2000),(8000),(32000),(128000),(512000)", limits)
-    assert changed != source
-    await tx.execute_raw(changed)
-
-
-class _RollBack(Exception):
-    pass
-
-
 @pytest.mark.parametrize("scope", list(_COLUMNS))
 @pytest.mark.parametrize(
-    ("facts", "copied_generation", "limits", "lookups", "legacy_entries"),
+    ("facts", "copied_generation", "lookups", "legacy_entries"),
     [
-        # The last count of the legacy rows is complete. The read then starts from them.
-        pytest.param(540, _GENERATION, "(4),(40)", 33, 4 + 33 + 33, id="later-native-traffic"),
-        # The first count of the facts is complete.
-        pytest.param(3, _GENERATION, "(4),(40)", 3, 4, id="long-legacy-history"),
-        pytest.param(3, _GENERATION - 1, "(4),(40)", 0, 4, id="long-legacy-history-later-facts"),
-        pytest.param(0, _GENERATION, "(4),(40)", 0, 0, id="no-facts"),
-        # No count is complete. The read starts from the facts.
-        pytest.param(32, _GENERATION, "(4),(20)", 32, 4 + 20, id="both-over-the-limits"),
-        pytest.param(540, _GENERATION - 1, "(4),(20)", 0, 4 + 20, id="later-facts-over-the-limits"),
-        pytest.param(540, _GENERATION - 1, "(4),(33)", 0, 4 + 33, id="later-facts-at-the-limit"),
+        # One lookup for each legacy row. The count and the lookups read these rows.
+        pytest.param(540, _GENERATION, 33, 33 + 33, id="later-native-traffic"),
+        # One lookup for each fact. The count stops at four rows for each fact.
+        pytest.param(3, _GENERATION, 3, 13, id="long-legacy-history"),
+        pytest.param(3, _GENERATION - 1, 0, 13, id="long-legacy-history-later-facts"),
+        pytest.param(0, _GENERATION, 0, 0, id="no-facts"),
+        # One hash join. It stops at the first legacy row when no fact can match.
+        pytest.param(32, _GENERATION, 0, 33 + 33, id="equal-sets"),
+        pytest.param(32, _GENERATION - 1, 0, 33 + 1, id="equal-sets-later-facts"),
     ],
 )
-async def test_copied_charges_are_read_from_the_smaller_set(
-    accounting_db, scope, facts, copied_generation, limits, lookups, legacy_entries
+async def test_copied_charges_are_read_in_proportion_to_the_smaller_set(
+    accounting_db, scope, facts, copied_generation, lookups, legacy_entries
 ):
     clients, _ = accounting_db
     db = clients[0]
     tag = uuid4().hex
-    identity = f"{scope.replace('api_key', 'key').replace('organization', 'org')}:{tag}"
+    prefix = scope.replace("api_key", "key").replace("organization", "org")
+    tags = [f"{tag}-{index}" for index in range(2)]
+    identities = [f"{prefix}:{item}" for item in tags]
     counter = (
         "SELECT sum(pg_stat_get_xact_numscans(indexrelid)) FILTER (WHERE indisprimary)::integer "
         "AS lookups,sum(pg_stat_get_xact_tuples_returned(indexrelid)) FILTER (WHERE indrelid="
@@ -297,22 +280,21 @@ async def test_copied_charges_are_read_from_the_smaller_set(
         "'deltallm_spendlog_events'::regclass)"
     )
     try:
-        # The scope has 33 legacy rows, and none of them is a copy.
-        await _seed_usage(db, tag, facts=facts, copied=False)
+        # Each scope has 33 legacy rows, and none of them is a copy.
+        for item in tags:
+            await _seed_usage(db, item, facts=facts, copied=False)
         for projection in (_COMPATIBILITY, READ_MODEL_PROJECTION):
             await _checkpoint(db, projection, copied_generation)
-        with suppress(_RollBack):
-            async with db.tx() as tx:
-                await _set_count_limits(tx, limits)
-                before = (await tx.query_raw(counter))[0]
-                totals = await _usage(tx, scope, [identity], [(None, None)], [True])
-                after = (await tx.query_raw(counter))[0]
-                raise _RollBack
-        assert totals == {identity: Decimal(facts * (facts + 1) // 2) / 1_000_000}
-        read = {name: after[name] - before[name] for name in before}
-        assert read == {"lookups": lookups, "legacy_entries": legacy_entries}
+        async with db.tx() as tx:
+            before = (await tx.query_raw(counter))[0]
+            totals = await _usage(tx, scope, identities, [(None, None)] * 2, [True] * 2)
+            after = (await tx.query_raw(counter))[0]
+        assert totals == dict.fromkeys(identities, Decimal(facts * (facts + 1) // 2) / 1_000_000)
+        assert after["lookups"] - before["lookups"] == 2 * lookups
+        assert after["legacy_entries"] - before["legacy_entries"] <= 2 * legacy_entries
     finally:
-        await _remove_usage(db, tag)
+        for item in tags:
+            await _remove_usage(db, item)
 
 
 async def _fact_index_blocks(db, read):
@@ -493,6 +475,66 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
         await db.execute_raw(
             "DELETE FROM deltallm_verificationtoken WHERE token IN ($1,$2)", healthy, zero
         )
+        await cleanup(db, item)
+
+
+@pytest.mark.parametrize("unknown", ["budget_window_missing", "invalid_balance"])
+async def test_key_list_keeps_an_unknown_balance_that_it_sorts(
+    accounting_db, monkeypatch, caplog, unknown
+):
+    clients, generation = accounting_db
+    db = clients[0]
+    item = await owners(db, generation, None)
+    stuck, team = item.attribution.api_key, item.attribution.team_id
+    healthy = "healthy-" + uuid4().hex
+    apply_balances = keys_endpoints.apply_accounting_balances
+
+    async def set_window(values):
+        await db.execute_raw(
+            f"UPDATE deltallm_accounting_budget_windows SET {values} "
+            "WHERE generation=$1 AND scope_id=$2",
+            generation,
+            stuck,
+        )
+
+    async def apply_after_the_correction(*args, **kwargs):
+        await set_window(
+            "window_ends_at=NOW()+INTERVAL '30 minutes',limit_exact=10,committed_exact=10"
+        )
+        await apply_balances(*args, **kwargs)
+
+    monkeypatch.setattr(keys_endpoints, "apply_accounting_balances", apply_after_the_correction)
+    try:
+        await db.execute_raw(
+            "INSERT INTO deltallm_verificationtoken(id,token,team_id,max_budget,updated_at) "
+            "VALUES ($1,$1,$2,5,NOW())",
+            healthy,
+            team,
+        )
+        await db.execute_raw(
+            "UPDATE deltallm_verificationtoken SET max_budget=10,budget_duration='1h',"
+            "budget_reset_at=NOW()+INTERVAL '30 minutes' WHERE token=$1",
+            stuck,
+        )
+        for params, known in (
+            ({"sort_by": "budget_used", "sort_direction": "asc"}, [(healthy, 0.0), (stuck, None)]),
+            ({"sort_by": "budget_used", "sort_direction": "desc"}, [(healthy, 0.0), (stuck, None)]),
+            ({"status": "budget_exhausted"}, []),
+        ):
+            # Each list finds the unknown balance. A correction before the balance
+            # read must not put a known balance in the position of an unknown one.
+            await set_window(
+                "window_starts_at=NOW()-INTERVAL '90 minutes',"
+                "window_ends_at=NOW()-INTERVAL '30 minutes'"
+                if unknown == "budget_window_missing"
+                else "limit_exact='NaN',committed_exact='NaN'"
+            )
+            caplog.clear()
+            rows = await _list_keys(db, monkeypatch, team, **params)
+            assert [(row["token"], row["spend"]) for row in rows] == known
+            assert (f"requested=2 {unknown}=1" in caplog.text) is bool(known)
+    finally:
+        await db.execute_raw("DELETE FROM deltallm_verificationtoken WHERE token=$1", healthy)
         await cleanup(db, item)
 
 

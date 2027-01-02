@@ -37,7 +37,7 @@ export function currentPeriodSpend(key: PeriodBalance, now = Date.now(), nativeB
 }
 
 const READ_AFTER_RESET_MS = 1_000;
-/** Delay before the page reads the balance of an ended period one more time. */
+/** First delay before the page reads the list again after a failure, or for a period that already ended. */
 export const READ_ENDED_PERIOD_MS = 30_000;
 
 /** Times after now at which a budget period ends. */

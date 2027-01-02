@@ -101,7 +101,7 @@ Use **Sort by** to order the list by Created, Name, Last used, Expires, or Budge
 
 The **Budget** column shows **Unavailable** when the gateway cannot read the spend of a key. The spend is then unknown. It is not zero. The other keys and all key actions stay available. A message above the list shows how many keys have no spend value. Select **Retry** to read them again. If the value does not come back after some minutes, an operator can find the reason in the API log. See [Unavailable balances](../deployment/accounting-v2.md#unavailable-balances).
 
-With native accounting, a spend is only for its budget period. When the period ends, an open page shows **Unavailable** for that key until it reads the spend of the new period. It does this automatically, and tries again each 30 seconds if a read fails.
+With native accounting, a spend is only for its budget period. When the period ends, an open page shows **Unavailable** for that key until it reads the spend of the new period. It does this automatically while the browser tab is visible. If that read fails, the page tries again after 30 seconds, and then with longer intervals of up to five minutes. If the response still contains the ended period, the page reads the list again after 30 seconds. There is no automatic read for a key that shows **Unavailable** and has no reset time. Select **Retry** for such a key.
 
 If the full list does not load, the page shows the error and a **Retry** button. An empty list without an error means that no key matches the view.
 

@@ -3,7 +3,7 @@ import test from 'node:test';
 import CodingAgentsAdmin from '../src/components/coding-agents/CodingAgentsAdmin';
 import ConnectCodingAgent from '../src/components/coding-agents/ConnectCodingAgent';
 import ApiKeys from '../src/pages/ApiKeys';
-import { button, click, held, keyPage, pageText, settle, unavailable, withKeyListPage } from './keyListPage';
+import { button, click, controlClock, held, keyPage, pageText, unavailable, withKeyListPage } from './keyListPage';
 
 const DAY_MS = 86_400_000;
 
@@ -98,30 +98,29 @@ test('a native balance of an ended period is unknown, and an old counter is zero
   }
 });
 
-test('an open page reads the new balance when the period ends', async () => {
+test('an open page reads the new balance when the period ends', async (context) => {
+  const pass = controlClock(context);
   for (const element of pages) {
-    const ends = Date.now() + 300;
+    const ends = Date.now() + 60_000;
     const waiting = held();
     const list = () => (Date.now() < ends ? keyPage([key('daily', 4.5, 10, ends - Date.now())]) : waiting.response);
     await withKeyListPage(element, list, async () => {
+      await pass(59_999);
       assert.ok(pageText().includes('$4.50'));
-      const until = async (text: RegExp) => {
-        for (let wait = 0; wait < 200 && !text.test(pageText()); wait += 1) await settle();
-        assert.match(pageText(), text);
-      };
       // The old spend goes away at the end of the period, not when the new balance arrives.
-      await until(/unavailable/i);
-      assert.ok(!pageText().includes('$4.50') && Date.now() < ends + 900);
+      await pass(1);
+      assert.ok(/unavailable/i.test(pageText()) && !pageText().includes('$4.50'));
+      await pass(1_000);
       await waiting.release(keyPage([key('daily', 0.25, 10)]));
-      await until(/\$0\.25/);
-      assert.ok(!/unavailable/i.test(pageText()));
+      assert.ok(pageText().includes('$0.25') && !/unavailable/i.test(pageText()));
     });
   }
 });
 
-test('a timer read does not count as user activity, and a retry does', async () => {
+test('a timer read does not count as user activity, and a retry does', async (context) => {
+  const pass = controlClock(context);
   for (const element of [...pages, <ApiKeys />]) {
-    const ends = Date.now() + 100;
+    const ends = Date.now() + 60_000;
     const reads: boolean[] = [];
     // After the period, the balance stays unknown, so the page offers a retry.
     const list = (_: URLSearchParams, background: boolean) => {
@@ -129,7 +128,9 @@ test('a timer read does not count as user activity, and a retry does', async () 
       return keyPage([Date.now() < ends ? key('daily', 4.5, 10, ends - Date.now()) : { ...key('daily', null, 10), budget_reset_at: null }]);
     };
     await withKeyListPage(element, list, async () => {
-      for (let wait = 0; wait < 200 && !reads.includes(true); wait += 1) await settle();
+      assert.ok(!reads.includes(true));
+      await pass(61_000);
+      assert.deepEqual(reads.slice(reads.indexOf(true)), [true]);
       await click('Retry');
       assert.deepEqual(reads.slice(reads.indexOf(true)), [true, false]);
     });

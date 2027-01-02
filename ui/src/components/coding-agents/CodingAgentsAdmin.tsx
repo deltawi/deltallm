@@ -110,7 +110,7 @@ export default function CodingAgentsAdmin() {
 
   const nativeBalances = list.data?.native_balances ?? false;
 
-  const now = useBalanceRefresh(list.data, list.refetchInBackground);
+  const now = useBalanceRefresh(list);
 
   const rows = useMemo(
     () => (list.data?.data ?? []).filter((row) => !agentFilter || codingAgentInfo(row.coding_agent?.agent).id === agentFilter),

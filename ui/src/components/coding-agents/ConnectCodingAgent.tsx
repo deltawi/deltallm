@@ -98,7 +98,7 @@ export default function ConnectCodingAgent() {
   useEffect(() => setMainModel(defaultAgentModels(agent, models).main), [agent, models]);
 
   const myKeys = useApi((signal, background) => keys.list({ coding_agent: true, my_keys: true, limit: 100 }, signal, background), []);
-  const now = useBalanceRefresh(myKeys.data, myKeys.refetchInBackground);
+  const now = useBalanceRefresh(myKeys);
 
   const create = async () => {
     const amount = Number(budget);
