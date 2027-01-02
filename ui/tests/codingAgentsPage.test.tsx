@@ -80,12 +80,19 @@ test('the operator can read an unknown spend again when the key has no reset tim
 test('a native balance of an ended period is unknown, and an old counter is zero', async () => {
   const keys = [key('ended', 4.5, 10, -1)];
   for (const element of pages) {
-    await withKeyListPage(element, () => keyPage(keys), async () => {
+    let answer = keys;
+    await withKeyListPage(element, () => keyPage(answer), async () => {
       assert.match(pageText(), /unavailable/i);
       assert.ok(!pageText().includes('$0.00') && !pageText().includes('$4.50'));
+      assert.ok(document.querySelector('[role="status"]')?.textContent?.includes('cannot read the spend of 1 key on this page'));
+      answer = [key('ended', 0.75, 10)];
+      await click('Retry');
+      assert.ok(pageText().includes('$0.75') && !/unavailable/i.test(pageText()));
+      assert.equal(button('Retry'), undefined);
     });
     await withKeyListPage(element, () => keyPage(keys, { native_balances: false }), async () => {
       assert.ok(pageText().includes('$0.00') && !/unavailable/i.test(pageText()));
+      assert.equal(button('Retry'), undefined);
     });
   }
 });

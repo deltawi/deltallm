@@ -543,7 +543,7 @@ export default function ApiKeys() {
     ? assetAccessLoadErrorMessage((editItem ? editAssetAccessError : null) || activeAssetAccessError)
     : null;
 
-  const unknownSpendCount = listError ? 0 : countUnknownSpend(result?.data ?? []);
+  const unknownSpendCount = listError ? 0 : countUnknownSpend(result?.data ?? [], now, result?.native_balances);
   const emptyMessage = listError
     ? 'The API keys did not load'
     : filtering

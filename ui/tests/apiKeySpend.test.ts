@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { currentPeriodSpend, nextBalanceRead, periodSpendTotal } from '../src/lib/apiKeySpend';
+import { countUnknownSpend, currentPeriodSpend, nextBalanceRead, periodSpendTotal } from '../src/lib/apiKeySpend';
 
 test('spend of an ended period shows as zero until the gateway resets it', () => {
   const now = Date.parse('2026-10-17T12:00:00Z');
@@ -24,6 +24,8 @@ test('a native balance is unknown after its period ends', () => {
   assert.equal(currentPeriodSpend(current, now, true), 4.5);
   assert.equal(currentPeriodSpend(ended, now, true), null);
   assert.deepEqual(periodSpendTotal([ended], now, true), { spend: null, unknown: 1 });
+  assert.equal(countUnknownSpend([ended, current], now, true), 1);
+  assert.equal(countUnknownSpend([ended, current], now, false), 0);
 });
 
 test('the next balance read follows the first period that ends', () => {

@@ -15,11 +15,15 @@
 --    IDs: without a start time, the two projectors use different times. Start
 --    from the smaller set: the facts of the period, or the legacy rows of the
 --    scope. A native charge adds no legacy row. Thus later native traffic, or a
---    long legacy history, does not make this part slow on its own.
+--    long legacy history, does not make this part slow on its own. A legacy
+--    count that reaches its limit is not complete, and the legacy rows are then
+--    never the start. The read of the facts skips later generations without a
+--    lookup.
 --
 -- ORDER BY with enable_sort=off makes the planner read the index that starts
 -- with the scope column. Statistics alone can make it select the global time
--- index, and then one busy tenant makes the read of all other scopes slow.
+-- index, and then one busy tenant makes the read of all other scopes slow. A
+-- lookup by event ID uses ORDER BY in the same way to get the primary key.
 -- "= ANY(ARRAY[...])" keeps the order column. With "=", each index has that order.
 CREATE FUNCTION deltallm_accounting_scope_usage(
     p_scope_type TEXT,p_scope_ids TEXT[],p_period_starts TIMESTAMPTZ[],
@@ -32,6 +36,8 @@ DECLARE
         WHEN 'api_key' THEN 'api_key' WHEN 'user' THEN 'user_id'
         WHEN 'team' THEN 'team_id' WHEN 'organization' THEN 'organization_id' END;
     copied_generations BIGINT[];
+    -- The maximum number of lookups that start from the legacy rows of a scope.
+    legacy_limit CONSTANT INTEGER := 500000;
 BEGIN
     IF scope_column IS NULL OR COALESCE(cardinality(p_scope_ids),0) NOT BETWEEN 1 AND 500
        OR cardinality(p_period_starts) IS DISTINCT FROM cardinality(p_scope_ids)
@@ -91,18 +97,18 @@ BEGIN
             ) f
         ) after_end
         CROSS JOIN LATERAL (
-            -- A read that starts from more rows cannot complete in its time limit.
             SELECT count(*) AS count FROM (
                 SELECT 1 FROM deltallm_spendlog_events l
                 WHERE wanted.legacy_current AND $5 IS NOT NULL
                   AND l.%1$I=ANY(ARRAY[wanted.scope_id])
-                ORDER BY l.%1$I LIMIT 500000
+                ORDER BY l.%1$I LIMIT $6
             ) l
         ) legacy_rows
         CROSS JOIN LATERAL (
+            -- Zero when the legacy count is not complete, so that the facts are the start.
             SELECT count(*) AS count FROM (
                 SELECT 1 FROM deltallm_accounting_usage_facts_v2 f
-                WHERE legacy_rows.count>0 AND f.%1$I=ANY(ARRAY[wanted.scope_id])
+                WHERE legacy_rows.count BETWEEN 1 AND $6-1 AND f.%1$I=ANY(ARRAY[wanted.scope_id])
                   AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
                   AND f.start_time<COALESCE(wanted.ends_at,'infinity')
                 ORDER BY f.%1$I LIMIT legacy_rows.count+1
@@ -113,14 +119,15 @@ BEGIN
                 SELECT f.spend_exact,f.protocol_generation FROM (
                     SELECT f.event_id,f.spend_exact,f.protocol_generation
                     FROM deltallm_accounting_usage_facts_v2 f
-                    WHERE period_facts.count BETWEEN 1 AND legacy_rows.count
+                    WHERE legacy_rows.count>0 AND period_facts.count<=legacy_rows.count
                       AND f.%1$I=ANY(ARRAY[wanted.scope_id])
                       AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
                       AND f.start_time<COALESCE(wanted.ends_at,'infinity')
                     ORDER BY f.%1$I
                 ) f
                 CROSS JOIN LATERAL (
-                    SELECT 1 FROM deltallm_spendlog_events l WHERE l.id=f.event_id OFFSET 0
+                    SELECT 1 FROM deltallm_spendlog_events l
+                    WHERE l.id=ANY(ARRAY[f.event_id]) ORDER BY l.id
                 ) l
                 UNION ALL
                 SELECT f.spend_exact,f.protocol_generation FROM (
@@ -131,7 +138,7 @@ BEGIN
                 ) l
                 CROSS JOIN LATERAL (
                     SELECT f.* FROM deltallm_accounting_usage_facts_v2 f
-                    WHERE f.event_id=l.id OFFSET 0
+                    WHERE f.event_id=ANY(ARRAY[l.id]) ORDER BY f.event_id
                 ) f
                 WHERE f.%1$I=wanted.scope_id
                   AND f.start_time>=COALESCE(wanted.starts_at,'-infinity')
@@ -140,6 +147,7 @@ BEGIN
             WHERE f.protocol_generation=ANY($5)
         ) copied
     $query$,scope_column)
-    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations;
+    USING p_scope_ids,p_period_starts,p_period_ends,p_legacy_current,copied_generations,
+        legacy_limit;
 END;
 $$;

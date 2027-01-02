@@ -53,11 +53,16 @@ test('both lists show a native balance only for its budget period', async () => 
   const both = [true, true];
   const none = [false, false];
   // The period ended before the response arrived.
-  await withPage(() => keyPage([daily(4.5, Date.now() - 1)]), async () => {
+  let answer = daily(4.5, Date.now() - 1);
+  await withPage(() => keyPage([answer]), async () => {
     assert.deepEqual([shown('Unavailable'), shown('$4.50')], [both, none]);
+    assert.ok(document.querySelector('[role="status"]')?.textContent?.includes('cannot read the spend of 1 key on this page'));
+    answer = daily(0.75, Date.now() + 86_400_000);
+    await click('Retry');
+    assert.deepEqual([shown('Unavailable'), shown('$0.75'), button('Retry')], [none, both, undefined]);
   });
   await withPage(() => keyPage([daily(4.5, Date.now() - 1)], { native_balances: false }), async () => {
-    assert.deepEqual([shown('Unavailable'), shown('$4.50')], [none, both]);
+    assert.deepEqual([shown('Unavailable'), shown('$4.50'), button('Retry')], [none, both, undefined]);
   });
   // The period ends while the page is open.
   const ends = Date.now() + 300;

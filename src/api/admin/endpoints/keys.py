@@ -43,6 +43,7 @@ from src.api.admin.key_access_policy import (
     _target_scope_permission_sets as _target_scope_permission_sets,
 )
 from src.api.admin.key_listing import (
+    BUDGET_WINDOW_COLUMNS,
     KeyLastUsedFilter,
     KeyOwnerFilter,
     KeySortKey,
@@ -52,6 +53,7 @@ from src.api.admin.key_listing import (
     budget_window_join,
     key_list_order_sql,
     needs_budget_window,
+    pop_budget_windows,
 )
 from src.auth.roles import Permission
 from src.db.identity.key_creation import (
@@ -652,8 +654,10 @@ async def list_keys(
     count_join_sql = join_sql
     if needs_budget_window(native_accounting=native_accounting, status=status, sort_by=None):
         count_join_sql += budget_window_join()
+    window_columns = ""
     if needs_budget_window(native_accounting=native_accounting, status=status, sort_by=sort_by):
         join_sql += budget_window_join()
+        window_columns = BUDGET_WINDOW_COLUMNS
     where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
 
     count_rows = await db.query_raw(
@@ -690,6 +694,7 @@ async def list_keys(
             vt.created_at,
             vt.updated_at,
             lu.last_used_at
+            {window_columns}
         FROM deltallm_verificationtoken vt {join_sql}
         {where_sql}
         {key_list_order_sql(sort_by, sort_direction, native_accounting=native_accounting)}
@@ -699,8 +704,13 @@ async def list_keys(
     )
 
     keys = [dict(row) for row in rows]
+    # A window can end between the two reads. The balances must agree with the
+    # sort and the filter, so they use the windows of the first read.
+    windows = pop_budget_windows(keys) if window_columns else None
     # One unknown balance must not hide the other keys.
-    await apply_accounting_balances(request, keys, AccountingScope.API_KEY, allow_unavailable=True)
+    await apply_accounting_balances(
+        request, keys, AccountingScope.API_KEY, allow_unavailable=True, windows=windows
+    )
     return {
         "data": [_key_response_payload(row) for row in keys],
         "pagination": {

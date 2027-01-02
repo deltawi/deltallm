@@ -130,7 +130,7 @@ export default function CodingAgentsAdmin() {
   // The page reads only the first keys. The agent filter and the total use these keys.
   const partial = list.data?.pagination.has_more ? `the first ${list.data.data.length} keys` : null;
   const filtered = Boolean(search || agentFilter || teamFilter);
-  const unknownSpendCount = list.error ? 0 : countUnknownSpend(rows);
+  const unknownSpendCount = list.error ? 0 : countUnknownSpend(rows, now, nativeBalances);
 
   const revoke = async () => {
     if (!revokeKey) return;

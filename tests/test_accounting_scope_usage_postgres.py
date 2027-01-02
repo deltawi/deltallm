@@ -1,6 +1,8 @@
 """Usage totals come from rollups, and one stuck budget does not hide other keys."""
 
 import os
+from contextlib import suppress
+from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from uuid import uuid4
@@ -245,17 +247,38 @@ async def test_native_generation_reads_no_copied_charges(accounting_db, checkpoi
         await _remove_usage(db, tag)
 
 
+async def _set_legacy_limit(tx, limit):
+    """Use a small limit until the end of the transaction, so that a test needs few rows."""
+
+    source = (
+        await tx.query_raw(
+            "SELECT pg_get_functiondef('deltallm_accounting_scope_usage'::regproc) AS source"
+        )
+    )[0]["source"]
+    changed = source.replace(":= 500000;", f":= {limit};")
+    assert changed != source
+    await tx.execute_raw(changed)
+
+
+class _RollBack(Exception):
+    pass
+
+
 @pytest.mark.parametrize("scope", list(_COLUMNS))
 @pytest.mark.parametrize(
-    ("facts", "copied_generation", "lookups"),
+    ("facts", "copied_generation", "limit", "lookups"),
     [
-        pytest.param(540, _GENERATION, 33, id="native-traffic-after-the-copies"),
-        pytest.param(3, _GENERATION, 3, id="long-legacy-history"),
-        pytest.param(3, _GENERATION - 1, 0, id="long-legacy-history-later-generation"),
+        pytest.param(540, _GENERATION, 34, 33, id="native-traffic-after-the-copies"),
+        pytest.param(3, _GENERATION, 34, 3, id="long-legacy-history"),
+        pytest.param(3, _GENERATION - 1, 34, 0, id="long-legacy-history-later-generation"),
+        # The legacy count is not complete. Each set has more rows than the limit.
+        pytest.param(32, _GENERATION, 20, 32, id="legacy-rows-over-the-limit"),
+        pytest.param(540, _GENERATION - 1, 20, 0, id="later-generation-over-the-limit"),
+        pytest.param(540, _GENERATION - 1, 33, 0, id="later-generation-at-the-limit"),
     ],
 )
 async def test_copied_charges_are_read_from_the_smaller_set(
-    accounting_db, scope, facts, copied_generation, lookups
+    accounting_db, scope, facts, copied_generation, limit, lookups
 ):
     clients, _ = accounting_db
     db = clients[0]
@@ -271,10 +294,13 @@ async def test_copied_charges_are_read_from_the_smaller_set(
         await _seed_usage(db, tag, facts=facts, copied=False)
         for projection in (_COMPATIBILITY, READ_MODEL_PROJECTION):
             await _checkpoint(db, projection, copied_generation)
-        async with db.tx() as tx:
-            before = (await tx.query_raw(counter))[0]["lookups"]
-            totals = await _usage(tx, scope, [identity], [(None, None)], [True])
-            after = (await tx.query_raw(counter))[0]["lookups"]
+        with suppress(_RollBack):
+            async with db.tx() as tx:
+                await _set_legacy_limit(tx, limit)
+                before = (await tx.query_raw(counter))[0]["lookups"]
+                totals = await _usage(tx, scope, [identity], [(None, None)], [True])
+                after = (await tx.query_raw(counter))[0]["lookups"]
+                raise _RollBack
         assert totals == {identity: Decimal(facts * (facts + 1) // 2) / 1_000_000}
         assert after - before == lookups
     finally:
@@ -369,6 +395,37 @@ async def test_invalid_usage_page_is_rejected(accounting_db, scope, ids, periods
         await _usage(clients[0], scope, ids, periods, current)
 
 
+async def _list_keys(
+    db, monkeypatch, team, *, status=None, sort_by="created_at", sort_direction="desc"
+):
+    state = SimpleNamespace(
+        prisma_manager=SimpleNamespace(client=db),
+        accounting_budget_reads=AccountingBudgetReadRepository(db),
+    )
+    monkeypatch.setattr(
+        keys_endpoints, "get_auth_scope", lambda *args, **kwargs: AuthScope(is_platform_admin=True)
+    )
+    result = await keys_endpoints.list_keys(
+        SimpleNamespace(app=SimpleNamespace(state=state)),
+        search=None,
+        team_id=team,
+        my_keys=False,
+        coding_agent=None,
+        organization_id=None,
+        owner=None,
+        owner_account_id=None,
+        status=status,
+        last_used=None,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        limit=10,
+        offset=0,
+        authorization=None,
+        x_master_key=None,
+    )
+    return result["data"]
+
+
 async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
     accounting_db, monkeypatch
 ):
@@ -377,34 +434,10 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
     item = await owners(db, generation, None)
     stuck, team = item.attribution.api_key, item.attribution.team_id
     healthy, zero = "healthy-" + uuid4().hex, "zero-" + uuid4().hex
-    state = SimpleNamespace(
-        prisma_manager=SimpleNamespace(client=db),
-        accounting_budget_reads=AccountingBudgetReadRepository(db),
-    )
-    monkeypatch.setattr(
-        keys_endpoints, "get_auth_scope", lambda *args, **kwargs: AuthScope(is_platform_admin=True)
-    )
 
-    async def spend(*, status=None, sort_by="created_at", sort_direction="desc"):
-        result = await keys_endpoints.list_keys(
-            SimpleNamespace(app=SimpleNamespace(state=state)),
-            search=None,
-            team_id=team,
-            my_keys=False,
-            coding_agent=None,
-            organization_id=None,
-            owner=None,
-            owner_account_id=None,
-            status=status,
-            last_used=None,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-            limit=10,
-            offset=0,
-            authorization=None,
-            x_master_key=None,
-        )
-        return {row["token"]: row["spend"] for row in result["data"]}
+    async def spend(**params):
+        rows = await _list_keys(db, monkeypatch, team, **params)
+        return {row["token"]: row["spend"] for row in rows}
 
     try:
         await db.execute_raw(
@@ -451,5 +484,72 @@ async def test_key_with_a_stuck_budget_window_does_not_hide_the_key_list(
     finally:
         await db.execute_raw(
             "DELETE FROM deltallm_verificationtoken WHERE token IN ($1,$2)", healthy, zero
+        )
+        await cleanup(db, item)
+
+
+@pytest.mark.parametrize("params", [{"sort_by": "budget_used"}, {"status": "budget_exhausted"}])
+async def test_key_list_shows_the_balance_that_it_sorts_or_filters(
+    accounting_db, monkeypatch, params
+):
+    clients, generation = accounting_db
+    db = clients[0]
+    item = await owners(db, generation, None)
+    used_up, team = item.attribution.api_key, item.attribution.team_id
+    healthy, uncapped = "healthy-" + uuid4().hex, "uncapped-" + uuid4().hex
+    apply_balances = keys_endpoints.apply_accounting_balances
+
+    async def apply_after_the_window_ends(*args, **kwargs):
+        await expire_policy(db, generation, "api_key", used_up, roll=False)
+        await apply_balances(*args, **kwargs)
+
+    monkeypatch.setattr(keys_endpoints, "apply_accounting_balances", apply_after_the_window_ends)
+    try:
+        await db.execute_raw(
+            "INSERT INTO deltallm_verificationtoken(id,token,team_id,max_budget,updated_at) "
+            "VALUES ($1,$1,$3,5,NOW()),($2,$2,$3,NULL,NOW())",
+            healthy,
+            uncapped,
+            team,
+        )
+        await db.execute_raw(
+            "UPDATE deltallm_verificationtoken SET max_budget=10,budget_duration='1h',"
+            "budget_reset_at=NOW()+INTERVAL '30 minutes' WHERE token=$1",
+            used_up,
+        )
+        await db.execute_raw(
+            "UPDATE deltallm_accounting_budget_windows SET committed_exact=10 "
+            "WHERE generation=$1 AND scope_id=$2",
+            generation,
+            used_up,
+        )
+        selected = await db.query_raw(
+            "SELECT window_ends_at FROM deltallm_accounting_budget_windows "
+            "WHERE generation=$1 AND scope_id=$2",
+            generation,
+            used_up,
+        )
+        ends_at = datetime.fromisoformat(selected[0]["window_ends_at"])
+
+        rows = await _list_keys(db, monkeypatch, team, **params)
+        balances = [(row["token"], row["spend"]) for row in rows]
+        known = [(used_up, 10.0)]
+        if "sort_by" in params:
+            # A key without a budget has no window. Its balance comes from its usage.
+            known += [(healthy, 0.0), (uncapped, 0.0)]
+        assert balances == known
+        reset = {row["token"]: row["budget_reset_at"] for row in rows}
+        assert datetime.fromisoformat(reset[used_up]) == ends_at
+        assert all(not key.startswith("window_") for row in rows for key in row)
+        # The next read finds no current window.
+        rows = await _list_keys(db, monkeypatch, team)
+        assert {row["token"]: row["spend"] for row in rows} == {
+            used_up: None,
+            healthy: 0.0,
+            uncapped: 0.0,
+        }
+    finally:
+        await db.execute_raw(
+            "DELETE FROM deltallm_verificationtoken WHERE token IN ($1,$2)", healthy, uncapped
         )
         await cleanup(db, item)

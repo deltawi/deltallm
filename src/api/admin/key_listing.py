@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any, Literal
+
+from src.db.accounting.accounting_budget_reads import AccountingBudgetWindow
 
 KeyOwnerFilter = Literal["person", "service_account", "unassigned"]
 KeyStatusFilter = Literal["active", "expired", "expiring", "budget_exhausted"]
@@ -17,7 +20,7 @@ EXPIRING_SOON_DAYS = 7
 # budgets read the current committed window instead, as the list response does.
 _BUDGET_WINDOW_JOIN = """
     LEFT JOIN LATERAL (
-        SELECT w.committed_exact
+        SELECT w.committed_exact, w.window_ends_at
         FROM deltallm_accounting_protocols p
         JOIN deltallm_accounting_budget_windows w
           ON w.protocol_name = p.protocol_name AND w.generation = p.generation
@@ -26,6 +29,11 @@ _BUDGET_WINDOW_JOIN = """
           AND w.window_starts_at <= CURRENT_TIMESTAMP AND w.window_ends_at > CURRENT_TIMESTAMP
         ORDER BY w.window_id LIMIT 1
     ) bw ON TRUE
+"""
+
+
+BUDGET_WINDOW_COLUMNS = """,
+    bw.committed_exact::text AS window_committed, bw.window_ends_at
 """
 
 
@@ -46,6 +54,15 @@ def needs_budget_window(
 
 def budget_window_join() -> str:
     return _BUDGET_WINDOW_JOIN
+
+
+def pop_budget_windows(rows: Sequence[dict[str, Any]]) -> dict[str, AccountingBudgetWindow]:
+    """Remove ``BUDGET_WINDOW_COLUMNS`` from the rows, and return them for each key."""
+
+    return {
+        row["token"]: AccountingBudgetWindow(row.pop("window_committed"), row.pop("window_ends_at"))
+        for row in rows
+    }
 
 
 def append_key_list_filters(

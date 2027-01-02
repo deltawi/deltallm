@@ -143,7 +143,7 @@ export default function ConnectCodingAgent() {
 
   const expiryLabel = expiryChoices.find((option) => option.days === expiryDays)?.label ?? '';
   const agentKeys = myKeys.data?.data ?? [];
-  const unknownSpendCount = myKeys.error ? 0 : countUnknownSpend(agentKeys);
+  const unknownSpendCount = myKeys.error ? 0 : countUnknownSpend(agentKeys, now, myKeys.data?.native_balances);
 
   let body: React.ReactNode;
   if (teamList.loading && !teamList.data) {

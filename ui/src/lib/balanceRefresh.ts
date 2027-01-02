@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ApiKey } from './api';
-import { nextBalanceRead, READ_AFTER_RESET_MS } from './apiKeySpend';
+import { nextBalanceRead, periodEnds, READ_ENDED_PERIOD_MS } from './apiKeySpend';
 
 // A browser runs a timer with a longer delay immediately.
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -17,9 +17,10 @@ function runAt(time: number, run: () => void): () => void {
 }
 
 /**
- * Read the list again when a budget period ends, so an open page does not keep an old balance.
+ * Read the list again when a budget period ends, so an open page does not keep an old balance. The read
+ * repeats until a new page arrives, because a read can fail.
  *
- * Returns the time to show the balances for. It changes at the end of the period, before the new balance
+ * Returns the time to show the balances for. It changes at the end of each period, before the new balance
  * arrives, so the page does not show the spend of the old period as the current spend.
  */
 export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: boolean } | null, refetch: () => void): number {
@@ -28,14 +29,19 @@ export function useBalanceRefresh(page: { data: ApiKey[]; native_balances?: bool
     const start = Date.now();
     setNow(start);
     if (!page) return;
-    const delay = nextBalanceRead(page.data, start, page.native_balances);
-    if (delay == null) return;
-    const periodEnd = start + delay - READ_AFTER_RESET_MS;
     // A timer can run one millisecond before the clock shows its time.
-    const cancelClock = runAt(periodEnd, () => setNow(Math.max(Date.now(), periodEnd)));
-    const cancelRead = runAt(start + delay, refetch);
+    const cancelClocks = periodEnds(page.data, start).map((end) => runAt(end, () => setNow(Math.max(Date.now(), end))));
+    let cancelRead = () => {};
+    const readAt = (time: number) => {
+      cancelRead = runAt(time, () => {
+        refetch();
+        readAt(Date.now() + READ_ENDED_PERIOD_MS);
+      });
+    };
+    const delay = nextBalanceRead(page.data, start, page.native_balances);
+    if (delay != null) readAt(start + delay);
     return () => {
-      cancelClock();
+      cancelClocks.forEach((cancel) => cancel());
       cancelRead();
     };
   }, [page, refetch]);

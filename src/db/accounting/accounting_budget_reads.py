@@ -40,6 +40,14 @@ class BalanceUnavailableReason(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class AccountingBudgetWindow:
+    """Database values of a current budget window. Both are None when there is none."""
+
+    committed: object
+    ends_at: object
+
+
+@dataclass(frozen=True, slots=True)
 class AccountingBudgetBalance:
     scope_id: str
     spend: Decimal
@@ -76,9 +84,17 @@ class AccountingBudgetReadRepository:
         return page.balances
 
     async def read_page(
-        self, scope: AccountingScope, scope_ids: Sequence[str]
+        self,
+        scope: AccountingScope,
+        scope_ids: Sequence[str],
+        *,
+        windows: Mapping[str, AccountingBudgetWindow] | None = None,
     ) -> AccountingBudgetPage:
-        """Keep each readable balance when another scope has no known balance."""
+        """Keep each readable balance when another scope has no known balance.
+
+        ``windows`` replaces the current budget windows. A caller that selected its
+        rows with these windows then gets balances that agree with that selection.
+        """
 
         if not scope_ids:
             return AccountingBudgetPage({}, {})
@@ -98,12 +114,17 @@ class AccountingBudgetReadRepository:
         pending: dict[str, BudgetReadPeriod] = {}
         now = datetime.now(UTC)
         for scope_id, row in rows.items():
+            window = (
+                AccountingBudgetWindow(row["committed"], row["window_ends_at"])
+                if windows is None
+                else windows[scope_id]
+            )
             try:
-                if row["committed"] is not None:
-                    reset = _time(row["window_ends_at"])
+                if window.committed is not None:
+                    reset = _time(window.ends_at)
                     balances[scope_id] = AccountingBudgetBalance(
                         scope_id,
-                        _money(row["committed"]),
+                        _money(window.committed),
                         # A lifetime window is not a recurring reset date.
                         reset if row["budget_duration"] is not None else None,
                     )
